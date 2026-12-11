@@ -1,0 +1,2102 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/png" href="assets/icon.png"><link rel="apple-touch-icon" href="assets/icon.png"><title>Nexus Dream Chamber — Mark 1 (Ezra build)</title>
+<style>
+  html,body{margin:0;height:100%;font-family:system-ui,sans-serif;color:#fff;background:#1a1c20}
+  #ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;gap:14px;text-align:center;padding:24px;z-index:1}
+  h1{font-size:22px;font-weight:600;margin:0}
+  #msg{background:#000a;padding:10px 16px;border-radius:12px;max-width:560px;font-size:15px;line-height:1.4}
+  button{font-size:22px;padding:16px 28px;border-radius:14px;border:0;background:#2b7cff;color:#fff;cursor:pointer}
+  button:disabled{opacity:.4;cursor:default}
+  canvas{position:fixed;inset:0;width:100%;height:100%;z-index:0}
+  .hint2d{font-size:14px;opacity:.85;max-width:580px;line-height:1.45}
+</style>
+</head><body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h1>Floating 3D windows</h1>
+  <div id="msg">Loading video…</div>
+  <button id="start" disabled>Enter AR (passthrough)</button>
+  <button id="musicBtn" style="margin-left:12px;background:#3a4a5e">♪ Music: Off</button>
+  <label id="volWrap" style="display:none;font-size:15px">Volume <input id="volRange" type="range" min="0" max="100" value="60" style="vertical-align:middle;width:180px"> <span id="volPct">60%</span></label>
+  <p class="hint2d">
+    Stereo windows float in front of you in passthrough, with a small control panel below them. Windows A and B open on two scene windows (Aurora Lake, Jungle). The picker has 16 cards on six pages: seven scene windows, two planet clips, the Ezra cut-out (no frame) and six particle clouds (Fireflies, Spores, Snow, Embers, Sparkles, Heavy Rain).<br>
+    <b>Particles:</b> tap a particle card and a glowing cloud appears about 1 m in front of you. Grab, move and resize it exactly like a window (0.3–4×). Point at it for its outline and a small ✕ button; trigger on the ✕, or click the thumbstick while holding it, to remove it. Up to five clouds (about 5,000 points) at once; A or X removes them all.<br>
+    <b>Trigger</b> (or pinch) while pointing at a window or the panel: grab and move it. A ray and reticle show what you’re pointing at. Each controller can hold a different one. <b>Hands: point (index out, thumb up) to show the ray • make a fist to hide it • pinch to grab</b>.<br>
+    <b>Keep the trigger down and squeeze the grip</b> on a window or the panel, then move your hand farther from or closer to your head to resize it (windows 0.3–4×, panel 0.5–3×). It stays put while you scale. Thumbstick up/down also resizes while grabbed. <b>Thumbstick left/right</b> while grabbing a window cycles that window’s clip; while <b>pointing at the panel</b> it flips the picker page (or use the ‹ › buttons / page dots).<br>
+    <b>Release the trigger</b> to lock it in place. <b>A or X</b> resets everything (A and B go back to Aurora Lake and Jungle; the panel returns to its default size). Panel: <b>✕ Close</b> hides it (<b>B or Y</b> brings it back), the clip buttons swap the last-grabbed window, and <b>+ Add window</b> (or thumbstick click) adds a third window with the highlighted clip.
+  </p>
+</div>
+<!-- Nine shared stereo assets, each embedded once and reused by any window (decoded lazily, only while shown):
+     #srcS0..S5 six spatial stills (Depth Anything V2 Small + DIBR), full SBS WebP q90:
+        S0 Jungle, S1 Canyon, S2 Earth Orbit, S3 Night City: 3840×1280 (1920×1280 per eye, 3:2)
+        S4 Portrait 2560×1280 (1280×1280 per eye, 1:1, opaque), S5 Aurora Lake 3840×1280
+     #src0 Planet A — full SBS video 2304×768 (1152×768 per eye), muted, no audio stream, opaque
+     #src1 Planet B — full SBS video 2304×768 (1152×768 per eye), muted, no audio stream, opaque
+     #src2 Raincoat  — full SBS 1344×1466 (672×1466 per eye), green-keyed like the Madison page
+     #thumbS0..S5 left-eye picker thumbnails. Window C has no extra embed; it points at one of these nine.
+     Swap a source by replacing the corresponding base64. -->
+<script>
+"use strict";
+const DIST=1.5, OFFSET=0.70, TOE=16*Math.PI/180;
+const PLANET_W=1.2, PLANET_H=1.2*768/1152; // native 3:2, 1.2 m wide
+const RAIN_H=1.90, RAIN_W=1.90*720/1280;
+const PANEL_W=1.42, PANEL_CW=1800, PANEL_CH=1200, PANEL_H=PANEL_W*PANEL_CH/PANEL_CW;
+const SCALE_MIN=0.3, SCALE_MAX=4, PANEL_SCALE_MIN=0.5, PANEL_SCALE_MAX=3, SCALE_RATE=0.9;
+const DEADZONE=0.15, GRAB_NEAR=0.22, GRIP_THRESH=0.55;
+const KEY=0.92, SMOOTH=[0.22,0.88]; // tighter than Madison so padding keys fully to 0
+// Tunable hand-ray gestures. Extension = tip-to-wrist / proximal-to-wrist (knuckle scale).
+// Curl = 0 (straight) .. 1 (folded), from the metacarpal→proximal vs mid/distal→tip angle.
+const GESTURE={
+  holdMs: 140,          // pose must hold this long before rayOn toggles
+  extOn: 1.90,          // index/thumb enter-extended if ext >= this
+  extOnLow: 1.70,       // stay extended down to this (hysteresis)
+  extOff: 1.40,         // enter-curled if ext <= this
+  extOffHigh: 1.60,     // stay curled up to this
+  curlExt: 0.28,        // extended if curl <= this (≈32°)
+  curlExtStay: 0.36,    // stay extended
+  curlFist: 0.52,       // curled if curl >= this (≈62°)
+  curlFistStay: 0.44,   // stay curled
+  thumbFar: 1.15,       // thumb-tip to index-proximal / knuckle-scale: extended/up
+  thumbFarLow: 0.95,    // stay extended
+  thumbTuck: 0.70,      // tucked if at or below this
+  thumbTuckHigh: 0.85   // stay tucked
+};
+const msg=t=>{document.getElementById('msg').textContent=t;console.log('[msg]',t)};
+
+// Spatial stills: native aspect windows (3:2 landscape 1.2 x 0.8 m, 1:1 portrait 0.95 m).
+const STILL_W=1.2, STILL_H=1.2*1280/1920, PORTRAIT_S=0.95;
+// Picker order = card order (3 per page). Assets 0 and 1 are the default windows A and B.
+const ASSET_DEFS=[
+  {id:'aurora',  label:'Aurora Lake', src:'assets/aurora.webp', thumb:'assets/aurora-thumb.webp', mime:'image/webp', thumbMime:'image/webp', still:true, key:false, w:STILL_W, h:STILL_H},
+  {id:'jungle',  label:'Jungle',      src:'assets/jungle.mp4', thumb:'assets/jungle-thumb.webp', mime:'video/mp4', thumbMime:'image/webp', still:false, key:false, w:PLANET_W, h:PLANET_H},
+  {id:'canyon',  label:'Canyon',      src:'assets/canyon.webp', thumb:'assets/canyon-thumb.webp', mime:'image/webp', thumbMime:'image/webp', still:true, key:false, w:STILL_W, h:STILL_H},
+  {id:'earth',   label:'Earth Orbit', src:'assets/earth.webp', thumb:'assets/earth-thumb.webp', mime:'image/webp', thumbMime:'image/webp', still:true, key:false, w:STILL_W, h:STILL_H},
+  {id:'city',    label:'Night City',  src:'assets/city.webp', thumb:'assets/city-thumb.webp', mime:'image/webp', thumbMime:'image/webp', still:true, key:false, w:STILL_W, h:STILL_H},
+  {id:'portrait',label:'Portrait',    src:'assets/portrait.webp', thumb:'assets/portrait-thumb.webp', mime:'image/webp', thumbMime:'image/webp', still:true, key:false, w:PORTRAIT_S, h:PORTRAIT_S},
+  {id:'planetA', label:'Planet A', src:'assets/planet-a.mp4', thumb:'assets/planet-a-thumb.jpg', mime:'video/mp4', thumbMime:'image/jpeg', still:false, key:false, w:PLANET_W, h:PLANET_H},
+  {id:'planetB', label:'Planet B', src:'assets/planet-b.mp4', thumb:'assets/planet-b-thumb.jpg', mime:'video/mp4', thumbMime:'image/jpeg', still:false, key:false, w:PLANET_W, h:PLANET_H},
+  {id:'rain',    label:'Ezra', src:'assets/ezra.mp4', thumb:'assets/ezra-thumb.webp', mime:'video/mp4', thumbMime:'image/webp', still:false, key:true,  w:RAIN_W, h:RAIN_H, fit:'contain'},
+  {id:'rainfall',label:'Heavy Rain', src:'assets/heavy-rain.webp', thumb:'assets/heavy-rain-thumb.webp', mime:'image/webp', thumbMime:'image/webp', still:true, key:false, w:STILL_W, h:STILL_H}
+];
+// v16: six grabbable particle clouds share the picker (cards 10..15). They are not media assets.
+const FX_DEFS=[
+  {id:'fireflies',label:'Fireflies', fx:true, n:300,  tag:'Particles'},
+  {id:'spores',   label:'Spores',    fx:true, n:800,  tag:'Particles'},
+  {id:'snow',     label:'Snow',      fx:true, n:1400, tag:'Particles'},
+  {id:'embers',   label:'Embers',    fx:true, n:700,  tag:'Particles'},
+  {id:'sparkles', label:'Sparkles',  fx:true, n:500,  tag:'Particles'},
+  {id:'rain',     label:'Heavy Rain', fx:true, n:1600, tag:'Particles'}
+];
+const CARD_DEFS=ASSET_DEFS.concat(FX_DEFS);
+const ASSET_N=ASSET_DEFS.length, CARD_N=CARD_DEFS.length, PAGE_SIZE=3, PAGE_N=Math.ceil(CARD_N/PAGE_SIZE);
+const MAX_FX=5, MAX_FX_POINTS=5000, FX_SIZE=0.6, FX_HIT_R=0.34;
+const ASSET_INDEX={}; ASSET_DEFS.forEach((d,i)=>ASSET_INDEX[d.id]=i);
+const assets=[];
+let RELEASE_MS=6000;   // an unshown asset frees its decoder / texture after this long
+
+// GitHub Pages build: media lives in assets/ as separate files, loaded by relative URL
+// (was: raw base64 in <script type="text/plain"> blocks decoded via atob -> Blob).
+function makeVideo(url){
+  const v=document.createElement('video');
+  v.src=url;
+  v.loop=true; v.playsInline=true; v.muted=true; v.defaultMuted=true;
+  v.volume=0; v.preload='auto';
+  v.setAttribute('playsinline',''); v.setAttribute('muted','');
+  return v;
+}
+function makeTex(){
+  const t=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,t);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([20,20,24,255]));
+  for(const [k,v] of [[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],
+                      [gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D,k,v);
+  return t;
+}
+
+const canvas=document.getElementById('c');
+const gl=canvas.getContext('webgl2',{xrCompatible:true,alpha:true,premultipliedAlpha:true,antialias:true});
+if(!gl){msg('WebGL2 not available');throw new Error('no webgl2');}
+gl.getExtension('EXT_color_buffer_float'); // harmless if missing
+gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+
+function sh(t,s){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);
+  if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(x));return x}
+function link(vs,fs){const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));
+  gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));return p}
+
+const VS=`#version 300 es
+uniform mat4 uP,uV,uM; layout(location=0) in vec2 aPos; out vec2 vUV;
+void main(){ vUV=vec2(aPos.x+0.5,aPos.y+0.5); gl_Position=uP*uV*uM*vec4(aPos,0.0,1.0); }`;
+// mode 0: stereo window (uKeyed=0 opaque, uKeyed=1 green-key). mode 1: panel / gizmo texture.
+// Outline on windows only while hovered or grabbed (uHover>0.5). Fully keyed pixels are discarded.
+const FS=`#version 300 es
+precision highp float;
+uniform sampler2D uTex; uniform float uMode,uHover,uEye,uEps,uKeyed,uKey,uOpacity; uniform vec2 uSmooth;
+uniform float uBezel,uPanelFloor; uniform vec2 uFloorY,uOuter,uInner,uInset; uniform vec4 uBz; // uBz: alpha, glow, corner radius (m), inner shadow
+in vec2 vUV; out vec4 o;
+// signed distance to a rounded box centred at the origin
+float sdRoundBox(vec2 p, vec2 b, float r){
+  vec2 q=abs(p)-b+r;
+  return length(max(q,0.0))+min(max(q.x,q.y),0.0)-r;
+}
+void main(){
+  if(uMode>0.5){
+    o=texture(uTex,vUV);
+    if(o.a<0.04) discard;
+    // Panel opacity: the bottom slider bars (opacity bar, plus the music-volume bar while music is on)
+    // keep a floor so the sliders and their text stay readable when the rest of the panel is faded.
+    // uFloorY = vUV.y ramp (lo,hi): canvas y 986..1006 (opacity bar only) or 860..880 (volume bar shown).
+    float bar=1.0-smoothstep(uFloorY.x,uFloorY.y,vUV.y);
+    o*=mix(uOpacity,max(uOpacity,uPanelFloor),bar);
+    return;
+  }
+  vec2 pm=(vUV-0.5)*uOuter;                  // metres from the quad centre
+  vec2 vid=pm/uInner+0.5;                    // 0..1 across the video area
+  bool inVideo = all(greaterThanEqual(vid,vec2(0.0))) && all(lessThanEqual(vid,vec2(1.0)));
+  vec3 rim=uHover>2.5?vec3(1.00,0.78,0.18):uHover>1.5?vec3(0.15,1.00,1.00):vec3(0.40,0.80,1.00);
+  float hoverAmt=uHover>2.5?0.92:uHover>1.5?0.88:0.55;
+  if(uKeyed>0.5){
+    float u=clamp(vUV.x*0.5,uEps,0.5-uEps)+0.5*uEye;
+    vec3 c=texture(uTex,vec2(u,vUV.y)).rgb;
+    float edge=min(vUV.x,min(vUV.y,min(1.0-vUV.x,1.0-vUV.y)));
+    const vec3 G=vec3(0.0,1.0,0.0);
+    float ge=c.g-max(c.r,c.b);
+    float a=smoothstep(uSmooth.x,uSmooth.y,1.0-ge/uKey);
+    if(ge>0.35) a=0.0;                 // clearly-green padding -> fully gone
+    if(edge<0.006 && a<0.90) a=0.0;    // kill residual stain at the quad border
+    float frame=0.0;
+    if(uHover>0.5) frame=smoothstep(0.014,0.003,edge);
+    if(a<0.10 && frame<0.02) discard;  // idle padding writes nothing; outline may still draw
+    vec3 fg=clamp((c-(1.0-a)*G)/max(a,0.02),0.0,1.0);
+    fg.g=min(fg.g,max(fg.r,fg.b)+0.04);
+    o=vec4(fg*a,a);
+    if(frame>0.0) o=mix(o,vec4(rim*hoverAmt,hoverAmt),frame);
+  }else if(uBezel<0.5){
+    float u=clamp(vUV.x*0.5,uEps,0.5-uEps)+0.5*uEye;
+    vec3 c=texture(uTex,vec2(u,vUV.y)).rgb;
+    float edge=min(vUV.x,min(vUV.y,min(1.0-vUV.x,1.0-vUV.y)));
+    o=vec4(c,1.0);
+    if(uHover>0.5 && edge<0.018) o.rgb=mix(o.rgb,rim,smoothstep(0.018,0.006,edge));
+  }else{
+    // ---- opaque planet window with frosted bezel ----
+    vec2 vc=clamp(vid,0.0,1.0);
+    float u=clamp(vc.x*0.5,uEps,0.5-uEps)+0.5*uEye;
+    vec3 c=texture(uTex,vec2(u,vc.y)).rgb;
+    float dO=sdRoundBox(pm,uOuter*0.5,uBz.z);          // <0 inside outer rounded boundary
+    float dI=sdRoundBox(pm,uInner*0.5,uBz.z*0.45);     // <0 inside the video opening
+    float px=max(uOuter.x*0.0012,0.0012);              // ~1 px in metres
+    float outerCov=1.0-smoothstep(-px,px,dO);
+    if(dO>px) discard;
+    // feathered outer falloff over the outer ~40% of the bezel band, milky frosted body inside
+    float featherW=max(uOuter.x-uInner.x,0.002)*0.5*uInset.x;   // uInset.x = feather fraction of the band
+    float feather=smoothstep(0.0,featherW,-dO);
+    float body=uBz.x*mix(0.0,1.0,feather);
+    // faint ice-blue glow line just inside the outer boundary
+    float glowLine=exp(-pow((dO+featherW*0.55)/(featherW*0.32),2.0))*uBz.y;
+    // inner shadow: darker inset right outside the video opening
+    float isw=max(uOuter.x-uInner.x,0.002)*0.5*0.22;
+    float innerSh=exp(-pow(max(dI,0.0)/isw,2.0))*uBz.w;
+    vec3 milk=vec3(0.90,0.95,0.99);
+    vec3 ice=vec3(0.62,0.90,1.00);
+    vec3 bcol=mix(milk,ice,clamp(glowLine,0.0,1.0)*0.7);
+    bcol*=1.0-0.55*innerSh;
+    float bA=clamp(body+glowLine*0.35,0.0,1.0)*outerCov;
+    vec4 bez=vec4(bcol*bA,bA);
+    float inVid=1.0-smoothstep(-px,px,dI);
+    vec4 vcol=vec4(c,1.0);
+    o=mix(bez,vcol,inVid);
+    if(bA<0.01 && inVid<0.5 && uHover<0.5) discard;   // fully transparent feather writes nothing
+    // hover / grab / resize outline: a crisp line along the OUTER edge of the bezel
+    if(uHover>0.5){
+      float rw=px*6.0;
+      float ring=smoothstep(-rw,-rw*0.55,dO)*(1.0-smoothstep(-px*0.5,px,dO));
+      o=mix(o,vec4(rim*hoverAmt,hoverAmt),clamp(ring,0.0,1.0));
+    }
+  }
+}`;
+const prog=link(VS,FS);
+const U=n=>gl.getUniformLocation(prog,n);
+const uP=U('uP'),uV=U('uV'),uM=U('uM'),uTex=U('uTex'),uMode=U('uMode'),uHover=U('uHover');
+const uEye=U('uEye'),uEps=U('uEps'),uKeyed=U('uKeyed'),uKey=U('uKey'),uSmoothU=U('uSmooth'),uOpacity=U('uOpacity');
+const uBezel=U('uBezel'),uPanelFloor=U('uPanelFloor'),uFloorY=U('uFloorY'),uOuter=U('uOuter'),uInner=U('uInner'),uInset=U('uInset'),uBz=U('uBz');
+// ---- decorative frosted bezel for opaque planet windows (never on the keyed Raincoat) ----
+const BEZEL={
+  width: 0.045,     // frosted band, metres, each side (~3.75 cm at 1.2 m; scales with the window)
+  feather: 0.45,    // fraction of the band used for the soft outer falloff into the wall
+  alpha: 0.55,      // milky body opacity
+  glow: 0.75,       // ice-blue glow line strength
+  corner: 0.07,     // outer corner radius, metres
+  innerShadow: 0.35 // darker inset where the bezel meets the video
+};
+const PANEL_OPACITY_MIN=0.20, PANEL_BAR_FLOOR=0.70;
+let panelOpacity=1;
+
+// gizmos: mode 0 solid, 1 ring reticle, 2 fresnel sphere, 3 soft capsule
+const GVS=`#version 300 es
+uniform mat4 uP,uV,uM; layout(location=0) in vec2 aPos; out vec2 vUV;
+void main(){ vUV=vec2(aPos.x+0.5,aPos.y+0.5); gl_Position=uP*uV*uM*vec4(aPos,0.0,1.0); }`;
+const GFS=`#version 300 es
+precision highp float; uniform vec4 uColor; uniform float uGMode;
+in vec2 vUV; out vec4 o;
+void main(){
+  vec2 p=vUV*2.0-1.0;
+  if(uGMode<0.5){ o=uColor; return; }
+  if(uGMode<1.5){
+    float r=length(p), ring=smoothstep(0.22,0.30,r)*smoothstep(0.98,0.78,r);
+    float dot=smoothstep(0.22,0.0,r);
+    float a=max(ring,dot)*uColor.a;
+    if(a<0.02) discard;
+    o=vec4(uColor.rgb*a,a); return;
+  }
+  if(uGMode<2.5){
+    float r=length(p); if(r>1.0) discard;
+    float ndv=sqrt(max(1.0-r*r,0.0));
+    float fres=pow(1.0-ndv,1.65);
+    vec3 col=mix(uColor.rgb*0.75, vec3(1.0), fres);
+    float a=uColor.a*(0.28+0.72*fres)*smoothstep(1.0,0.82,r);
+    o=vec4(col*a,a); return;
+  }
+  if(uGMode>3.5 && uGMode<4.5){   // thin glow ring (particle cloud outline)
+    float r=length(p);
+    float line=smoothstep(0.935,0.965,r)*smoothstep(1.0,0.975,r);
+    float halo=0.22*smoothstep(0.80,0.965,r)*smoothstep(1.0,0.97,r);
+    float a=(line+halo)*uColor.a; if(a<0.01) discard;
+    o=vec4(uColor.rgb*a,a); return;
+  }
+  if(uGMode>4.5){   // round remove button with a cross
+    float r=length(p); if(r>1.0) discard;
+    float disc=smoothstep(1.0,0.94,r);
+    float rim=smoothstep(0.78,0.90,r);
+    float d1=abs(p.x-p.y)*0.7071, d2=abs(p.x+p.y)*0.7071;
+    float cross=smoothstep(0.13,0.09,min(d1,d2))*smoothstep(0.62,0.54,r);
+    vec3 col=mix(vec3(0.03,0.07,0.11), uColor.rgb, rim);
+    col=mix(col, vec3(1.0), cross);
+    float a=max(0.72*disc, cross)*uColor.a;
+    o=vec4(col*a,a); return;
+  }
+  // capsule: x along length (-1..1), y across
+  float ax=abs(p.x), ay=abs(p.y);
+  float d=(ax<=1.0)?ay:length(vec2(ax-1.0,ay));
+  if(d>1.0) discard;
+  float ndv=sqrt(max(1.0-d*d,0.0));
+  float fres=pow(1.0-ndv,1.5);
+  vec3 col=mix(uColor.rgb*0.75, vec3(1.0), fres);
+  float a=uColor.a*(0.28+0.72*fres)*smoothstep(1.0,0.8,d);
+  o=vec4(col*a,a);
+}`;
+const gprog=link(GVS,GFS);
+const GU=n=>gl.getUniformLocation(gprog,n);
+const gP=GU('uP'),gV=GU('uV'),gM=GU('uM'),gColor=GU('uColor'),gMode=GU('uGMode');
+
+const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+const vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-.5,-.5, .5,-.5, -.5,.5, .5,.5]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+
+// ---- control panel ----
+const BTN_CLOSE={x:1648,y:128,w:88,h:78};       // header close
+const BTN_CLOSE_TOP={x:1692,y:36,w:62,h:52};   // status-strip close
+// picker: 16 cards on 6 pages (3 per page; 10 windows then 6 particle clouds). BTN_CLIPS are the three SLOTS of the visible page.
+const BTN_CLIPS=[
+  {x:165,y:268,w:470,h:470},
+  {x:665,y:268,w:470,h:470},
+  {x:1165,y:268,w:470,h:470}
+];
+const CARD_STRIP={x:135,y:240,w:1530,h:526};          // cached per-page card layer + dirty rect for page flips
+const BTN_PREV={x:58,y:459,w:88,h:88}, BTN_NEXT={x:1654,y:459,w:88,h:88};   // glass chevrons beside the card row
+const DOT_Y=763, DOT_STEP=44;
+const BTN_DOTS=Array.from({length:PAGE_N},(_,i)=>({x:900+(i-(PAGE_N-1)/2)*DOT_STEP-22,y:744,w:44,h:38}));
+const DOTS_RECT={x:900-(PAGE_N-1)/2*DOT_STEP-30,y:736,w:(PAGE_N-1)*DOT_STEP+60,h:54};
+const BTN_ADD={x:700,y:788,w:400,h:68};
+// Slider rows (canvas px): music volume (only while music is on) above the panel opacity bar.
+// Both are styled identically: glass bar, icon, label, track, glowing knob, percentage.
+const VBAR={x:70,y:880,w:PANEL_CW-140,h:110}, OBAR={x:70,y:1006,w:PANEL_CW-140,h:110};
+const VSLIDER={x:560,y:926,w:980,h:18};
+const VSLIDER_HIT={x:520,y:889,w:1060,h:92};
+// Opacity slider track (canvas px). Knob travels along this line.
+const SLIDER={x:560,y:1052,w:980,h:18};
+const SLIDER_HIT={x:520,y:1015,w:1060,h:92};
+const OPACITY_MIN=PANEL_OPACITY_MIN, OPACITY_MAX=1.0;   // slider drives the PANEL opacity (20–100%)
+// willReadFrequently keeps this canvas on the CPU rasterizer. On the GPU-accelerated
+// 2D path (SwiftShader here) the frosted-glass fill, shadows and thumbnail clips made
+// the top of the panel and the Planet A/B cards vanish from the canvas.
+const panelC=document.createElement('canvas'); panelC.width=PANEL_CW; panelC.height=PANEL_CH;
+panelC.getContext('2d',{willReadFrequently:true});
+// Cached static layer (glass, shadows, glows of the outer card, header, thumbnails, labels,
+// bar chrome). Repainted only when thumbnails load or window 3 is added/removed.
+const panelStatic=document.createElement('canvas'); panelStatic.width=PANEL_CW; panelStatic.height=PANEL_CH;
+panelStatic.getContext('2d',{willReadFrequently:true});
+let panelStaticKey=null;
+// Music toggle pill in the status strip, left of the status-strip close.
+const BTN_MUSIC={x:1392,y:32,w:276,h:60};
+const panelTex=makeTex();
+function rr(ctx,x,y,w,h,r,fill){ctx.fillStyle=fill;ctx.beginPath();
+  if(ctx.roundRect)ctx.roundRect(x,y,w,h,r);else ctx.rect(x,y,w,h);ctx.fill()}
+const thumbs=new Array(CARD_N).fill(null);
+let cardPage=0, musicVol=0.6;
+let panelHoverBtn=null, lastClock='';
+function loadThumbs(){
+  ASSET_DEFS.forEach((def,i)=>{
+    const img=new Image();
+    img.onload=()=>{thumbs[i]=img; uploadPanel();};
+    img.src=def.thumb;
+  });
+  FX_DEFS.forEach((def,j)=>{ thumbs[ASSET_N+j]=makeFxThumb(def.id); });   // procedural glowing thumbnails, ready at once
+  uploadPanel();
+}
+// Procedural thumbnails for the particle cards (796x660, same crop as the photo thumbs).
+function makeFxThumb(id){
+  const W=796,H=660, c=document.createElement('canvas'); c.width=W; c.height=H; c.naturalWidth=W; c.naturalHeight=H;
+  const g=c.getContext('2d');
+  let sd=id.split('').reduce((a,ch)=>a*31+ch.charCodeAt(0)|0,7);
+  const rnd=()=>{ sd=sd+0x6D2B79F5|0; let t=Math.imul(sd^sd>>>15,1|sd); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; };
+  const bg={fireflies:['#0b1a14','#050a08'],spores:['#0a1428','#120a24'],snow:['#17243a','#0a1018'],embers:['#2a0e06','#0c0504'],sparkles:['#0c1030','#05061a'],rain:['#0d1626','#05070d']}[id];
+  const gr=g.createLinearGradient(0,0,0,H); gr.addColorStop(0,bg[0]); gr.addColorStop(1,bg[1]); g.fillStyle=gr; g.fillRect(0,0,W,H);
+  g.globalCompositeOperation='lighter';
+  const glow=(x,y,r,rgb,a)=>{ const k=g.createRadialGradient(x,y,0,x,y,r); k.addColorStop(0,'rgba('+rgb+','+a+')'); k.addColorStop(0.35,'rgba('+rgb+','+(a*0.35)+')'); k.addColorStop(1,'rgba('+rgb+',0)'); g.fillStyle=k; g.fillRect(x-r,y-r,2*r,2*r); };
+  if(id==='fireflies'){ for(let i=0;i<46;i++){ const x=rnd()*W,y=rnd()*H, a=0.25+rnd()*0.75; glow(x,y,10+rnd()*26*a,rnd()<0.7?'190,255,70':'255,215,90',a); } }
+  else if(id==='spores'){ for(let i=0;i<120;i++){ const x=rnd()*W,y=H*(0.05+0.95*rnd()), f=1-y/H; glow(x,y,5+rnd()*13,rnd()<0.5?'60,230,255':'170,110,255',0.25+0.6*rnd()*(0.4+f)); } }
+  else if(id==='snow'){ for(let i=0;i<190;i++){ const x=rnd()*W,y=rnd()*H, r=3+rnd()*rnd()*14; glow(x,y,r*1.9,'225,238,255',0.35+0.6*rnd()); } }
+  else if(id==='embers'){ for(let i=0;i<110;i++){ const x=W*(0.2+0.6*rnd())+(rnd()-0.5)*80*rnd(), life=rnd(), y=H*(0.96-0.9*life); glow(x,y,6+rnd()*15*(1-life*0.6),life<0.5?'255,140,40':'255,70,25',(1-life*0.8)*(0.4+0.6*rnd())); } }
+  else if(id==='rain'){ for(let i=0;i<150;i++){ const x=rnd()*W,y=rnd()*H, len=26+rnd()*64; g.strokeStyle='rgba(190,215,255,'+(0.25+rnd()*0.45)+')'; g.lineWidth=1+rnd()*1.5; g.beginPath(); g.moveTo(x,y); g.lineTo(x-5,y+len); g.stroke(); } }
+  else { for(let i=0;i<90;i++){ const x=rnd()*W,y=rnd()*H, big=rnd()<0.18; glow(x,y,big?30:9,'200,225,255',big?0.9:0.55);
+      if(big){ g.strokeStyle='rgba(230,240,255,0.85)'; g.lineWidth=2.5; g.beginPath(); g.moveTo(x-38,y); g.lineTo(x+38,y); g.moveTo(x,y-38); g.lineTo(x,y+38); g.stroke(); } } }
+  g.globalCompositeOperation='source-over';
+  return c;
+}
+function roundPath(ctx,x,y,w,h,r){
+  ctx.beginPath();
+  if(ctx.roundRect) ctx.roundRect(x,y,w,h,r);
+  else ctx.rect(x,y,w,h);
+}
+function glassFill(ctx,x,y,w,h,r,fill){
+  roundPath(ctx,x,y,w,h,r); ctx.fillStyle=fill; ctx.fill();
+}
+function glowStroke(ctx,x,y,w,h,r,color,width,blur){
+  ctx.save();
+  ctx.shadowColor=color; ctx.shadowBlur=blur;
+  ctx.strokeStyle=color; ctx.lineWidth=width;
+  roundPath(ctx,x,y,w,h,r); ctx.stroke();
+  ctx.restore();
+}
+function drawHeadset(ctx,x,y,s){
+  ctx.save(); ctx.translate(x,y); ctx.scale(s,s);
+  ctx.strokeStyle='rgba(255,255,255,0.92)'; ctx.lineWidth=2.2; ctx.lineCap='round';
+  ctx.beginPath(); ctx.arc(0,-2,16,Math.PI*1.05,Math.PI*1.95); ctx.stroke();
+  roundPath(ctx,-20,-2,40,18,8); ctx.stroke();
+  ctx.restore();
+}
+function drawGridIcon(ctx,x,y,s){
+  ctx.save(); ctx.translate(x,y);
+  ctx.strokeStyle='rgba(255,255,255,0.95)'; ctx.lineWidth=3;
+  const g=8, c=22;
+  for(let iy=0;iy<2;iy++) for(let ix=0;ix<2;ix++){
+    roundPath(ctx, ix*(c+g), iy*(c+g), c, c, 5); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawGear(ctx,x,y){
+  ctx.save(); ctx.translate(x,y);
+  ctx.strokeStyle='rgba(255,255,255,0.95)'; ctx.fillStyle='rgba(255,255,255,0.95)';
+  ctx.lineWidth=3;
+  ctx.beginPath(); ctx.arc(0,0,13,0,Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0,0,5,0,Math.PI*2); ctx.stroke();
+  for(let i=0;i<8;i++){
+    const a=i*Math.PI/4;
+    ctx.save(); ctx.rotate(a);
+    ctx.fillRect(-3,-22,6,8);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+function clockText(){
+  const d=new Date();
+  let h=d.getHours(); const m=d.getMinutes();
+  const ap=h>=12?'PM':'AM'; h=h%12; if(h===0) h=12;
+  return h+':'+String(m).padStart(2,'0')+' '+ap;
+}
+// The slider controls the opacity of the Window View Picker panel itself (not the video windows).
+function focusOpacity(){ return panelOpacity; }
+function setFocusOpacity(v){
+  panelOpacity=Math.max(OPACITY_MIN, Math.min(OPACITY_MAX, v));
+}
+function sliderValueFromCanvasX(cx){
+  const t=(cx-SLIDER.x)/SLIDER.w;
+  return OPACITY_MIN + Math.max(0,Math.min(1,t))*(OPACITY_MAX-OPACITY_MIN);
+}
+
+// ---- static layer: everything that only changes when thumbnails arrive or window 3 toggles ----
+function paintPanelStatic(){
+  const ctx=panelStatic.getContext('2d'), has3=!!(objs[2]&&objs[2].active);
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.globalCompositeOperation='source-over';
+  ctx.shadowBlur=0;
+  ctx.clearRect(0,0,PANEL_CW,PANEL_CH);
+  // frosted milky glass card
+  ctx.save();
+  ctx.shadowColor='rgba(150,220,255,0.55)'; ctx.shadowBlur=36;
+  glassFill(ctx,28,28,PANEL_CW-56,PANEL_CH-56,52,'rgba(236,244,250,0.62)');
+  ctx.restore();
+  glowStroke(ctx,28,28,PANEL_CW-56,PANEL_CH-56,52,'rgba(186,236,255,0.95)',3,18);
+  glowStroke(ctx,34,34,PANEL_CW-68,PANEL_CH-68,46,'rgba(255,255,255,0.35)',1.5,0);
+
+  ctx.textBaseline='middle';
+  ctx.shadowColor='rgba(20,40,60,0.35)'; ctx.shadowBlur=6;
+  // status strip (clock + music pill are dynamic)
+  drawHeadset(ctx,78,66,1.15);
+  ctx.fillStyle='rgba(255,255,255,0.95)'; ctx.font='500 30px system-ui,sans-serif'; ctx.textAlign='left';
+  ctx.fillText('MR  \u2022  Live',118,68);
+  ctx.textAlign='center'; ctx.font='400 36px system-ui,sans-serif'; ctx.fillStyle='rgba(255,255,255,0.9)';
+  ctx.fillText('\u2715', BTN_CLOSE_TOP.x+BTN_CLOSE_TOP.w/2, BTN_CLOSE_TOP.y+BTN_CLOSE_TOP.h/2);
+  // divider
+  ctx.strokeStyle='rgba(255,255,255,0.35)'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(70,108); ctx.lineTo(PANEL_CW-70,108); ctx.stroke();
+
+  // header
+  drawGridIcon(ctx,78,150,1);
+  ctx.fillStyle='#fff'; ctx.textAlign='left'; ctx.font='650 54px system-ui,sans-serif';
+  ctx.fillText('Window View Picker',168,168);
+  ctx.fillStyle='rgba(255,255,255,0.82)'; ctx.font='400 30px system-ui,sans-serif';
+  ctx.fillText('Choose a virtual window to place in your space',168,222);
+  ctx.fillStyle='rgba(255,255,255,0.95)'; ctx.textAlign='center'; ctx.font='300 52px system-ui,sans-serif';
+  ctx.fillText('\u2715', BTN_CLOSE.x+BTN_CLOSE.w/2, BTN_CLOSE.y+BTN_CLOSE.h/2);
+
+  // add window pill base
+  glassFill(ctx,BTN_ADD.x,BTN_ADD.y,BTN_ADD.w,BTN_ADD.h,36, has3?'rgba(255,236,214,0.35)':'rgba(255,255,255,0.22)');
+  glowStroke(ctx,BTN_ADD.x,BTN_ADD.y,BTN_ADD.w,BTN_ADD.h,36,'rgba(255,255,255,0.7)',2,0);
+  ctx.fillStyle='#fff'; ctx.textAlign='center'; ctx.font='600 34px system-ui,sans-serif';
+  ctx.fillText(has3?'\u2212  Remove window 3':'+  Add window', BTN_ADD.x+BTN_ADD.w/2, BTN_ADD.y+BTN_ADD.h/2+1);
+
+  // bottom opacity bar chrome + track background (the music-volume bar above it is dynamic)
+  paintSliderChrome(ctx,OBAR,SLIDER,'Panel opacity',drawGear);
+  ctx.shadowBlur=0;
+}
+// One slider row, shared by the Panel opacity bar and the Music volume bar so they look identical.
+function paintSliderChrome(ctx,bar,sl,label,iconFn){
+  const cy=sl.y+sl.h/2;
+  glassFill(ctx,bar.x,bar.y,bar.w,bar.h,40,'rgba(255,255,255,0.18)');
+  glowStroke(ctx,bar.x,bar.y,bar.w,bar.h,40,'rgba(210,240,255,0.7)',2,6);
+  iconFn(ctx,140,cy);
+  ctx.fillStyle='#fff'; ctx.textAlign='left'; ctx.textBaseline='middle'; ctx.font='500 36px system-ui,sans-serif';
+  ctx.fillText(label,184,cy+1);
+  roundPath(ctx,sl.x,sl.y,sl.w,sl.h,9);
+  ctx.fillStyle='rgba(255,255,255,0.35)'; ctx.fill();
+}
+function paintSliderValue(ctx,sl,t,pct){
+  const kx=sl.x + t*sl.w, cy=sl.y+sl.h/2;
+  roundPath(ctx,sl.x,sl.y,Math.max(8,kx-sl.x),sl.h,9);
+  ctx.fillStyle='rgba(150,225,255,0.95)'; ctx.fill();
+  ctx.save();
+  ctx.shadowColor='rgba(180,235,255,0.95)'; ctx.shadowBlur=16;
+  ctx.beginPath(); ctx.arc(kx, cy, 22, 0, Math.PI*2);
+  ctx.fillStyle='#f7fcff'; ctx.fill();
+  ctx.restore();
+  ctx.lineWidth=3; ctx.strokeStyle='rgba(150,220,255,0.95)';
+  ctx.beginPath(); ctx.arc(kx, cy, 22, 0, Math.PI*2); ctx.stroke();
+  ctx.shadowColor='rgba(20,40,60,0.35)'; ctx.shadowBlur=4;
+  ctx.fillStyle='#fff'; ctx.textAlign='right'; ctx.textBaseline='middle'; ctx.font='500 36px system-ui,sans-serif';
+  ctx.fillText(pct+'%', PANEL_CW-110, cy+1);
+  ctx.shadowBlur=0;
+}
+function drawSpeaker(ctx,x,y){
+  ctx.save(); ctx.translate(x,y);
+  ctx.strokeStyle='rgba(255,255,255,0.95)'; ctx.fillStyle='rgba(255,255,255,0.95)'; ctx.lineWidth=3; ctx.lineCap='round'; ctx.lineJoin='round';
+  ctx.beginPath(); ctx.moveTo(-20,-8); ctx.lineTo(-10,-8); ctx.lineTo(2,-18); ctx.lineTo(2,18); ctx.lineTo(-10,8); ctx.lineTo(-20,8); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.arc(2,0,10,-0.9,0.9); ctx.stroke();
+  ctx.beginPath(); ctx.arc(2,0,19,-0.85,0.85); ctx.stroke();
+  ctx.restore();
+}
+// ---- cached card layer per page (glass card, border, thumbnail, label) ----
+const cardLayers=[]; // {canvas, sig}
+function pageThumbSig(p){ let t=''; for(let k=0;k<PAGE_SIZE;k++){ const i=p*PAGE_SIZE+k; t+= i<CARD_N ? (thumbs[i]?1:0) : 'x'; } return t; }
+function paintCardLayer(p){
+  let L=cardLayers[p];
+  if(!L){ const c=document.createElement('canvas'); c.width=CARD_STRIP.w; c.height=CARD_STRIP.h; c.getContext('2d',{willReadFrequently:true}); L=cardLayers[p]={canvas:c,sig:null}; }
+  const sig=pageThumbSig(p);
+  if(L.sig===sig) return L.canvas;
+  const ctx=L.canvas.getContext('2d');
+  ctx.setTransform(1,0,0,1,0,0); ctx.globalCompositeOperation='source-over'; ctx.shadowBlur=0;
+  ctx.clearRect(0,0,CARD_STRIP.w,CARD_STRIP.h);
+  ctx.translate(-CARD_STRIP.x,-CARD_STRIP.y);
+  for(let k=0;k<PAGE_SIZE;k++){
+    const i=p*PAGE_SIZE+k; if(i>=CARD_N) continue;
+    const b=BTN_CLIPS[k];
+    glassFill(ctx,b.x,b.y,b.w,b.h,36,'rgba(255,255,255,0.16)');
+    glowStroke(ctx,b.x,b.y,b.w,b.h,36,'rgba(255,255,255,0.55)',2,0);
+    const ix=b.x+36, iy=b.y+34, iw=b.w-72, ih=330;
+    ctx.save();
+    roundPath(ctx,ix,iy,iw,ih,22); ctx.clip();
+    ctx.fillStyle='rgba(20,28,40,0.35)'; ctx.fillRect(ix,iy,iw,ih);
+    const img=thumbs[i];
+    if(img && img.naturalWidth){
+      const ar=img.naturalWidth/img.naturalHeight, frameAr=iw/ih;
+      let dw,dh;
+      if(CARD_DEFS[i].fit==='contain'){      // Raincoat (keyed portrait): show the whole figure
+        if(ar>frameAr){ dw=iw; dh=iw/ar; } else { dh=ih; dw=ih*ar; }
+      }else{                                  // stills / planets: cover the inset frame (thumbs are left-eye crops)
+        if(ar>frameAr){ dh=ih; dw=ih*ar; } else { dw=iw; dh=iw/ar; }
+      }
+      ctx.drawImage(img, ix+(iw-dw)/2, iy+(ih-dh)/2, dw, dh);
+    }
+    ctx.restore();
+    ctx.strokeStyle='rgba(255,255,255,0.45)'; ctx.lineWidth=2;
+    roundPath(ctx,ix,iy,iw,ih,22); ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.font='500 40px system-ui,sans-serif';
+    ctx.shadowColor='rgba(20,40,60,0.35)'; ctx.shadowBlur=6;
+    ctx.fillText(CARD_DEFS[i].label, b.x+b.w/2, b.y+424);
+    ctx.shadowBlur=0;
+    if(CARD_DEFS[i].tag){   // small glass pill on particle cards
+      ctx.save(); const tx=ix+16, ty=iy+16, tw=150, th=40;
+      glassFill(ctx,tx,ty,tw,th,20,'rgba(10,20,34,0.55)');
+      ctx.fillStyle='rgba(210,240,255,0.95)'; ctx.font='600 24px system-ui,sans-serif'; ctx.textAlign='center'; ctx.shadowBlur=0;
+      ctx.fillText('\u2726 '+CARD_DEFS[i].tag, tx+tw/2, ty+th/2+1); ctx.restore();
+    }
+  }
+  ctx.setTransform(1,0,0,1,0,0);
+  L.sig=sig;
+  return L.canvas;
+}
+
+// ---- dynamic layer on top of the cached static layer ----
+function paintPanelDynamic(ctx){
+  const has3=!!(objs[2]&&objs[2].active);
+  ctx.textBaseline='middle';
+  ctx.shadowColor='rgba(20,40,60,0.35)'; ctx.shadowBlur=4;
+  // clock
+  ctx.textAlign='center'; ctx.font='500 30px system-ui,sans-serif'; ctx.fillStyle='rgba(255,255,255,0.95)';
+  ctx.fillText(clockText(), PANEL_CW/2, 68);
+  // music pill
+  const m=BTN_MUSIC, mHover=panelHoverBtn==='music';
+  glassFill(ctx,m.x,m.y,m.w,m.h,30, musicOn?'rgba(150,225,255,0.38)':'rgba(255,255,255,0.16)');
+  glowStroke(ctx,m.x,m.y,m.w,m.h,30, (musicOn||mHover)?'rgba(140,225,255,0.95)':'rgba(255,255,255,0.6)', musicOn?3:2, (musicOn||mHover)?12:0);
+  ctx.fillStyle='#fff'; ctx.font='600 30px system-ui,sans-serif'; ctx.textAlign='center';
+  ctx.fillText('\u266A  Music  '+(musicOn?'On':'Off'), m.x+m.w/2, m.y+m.h/2+1);
+
+  // current page of cards (cached layer), then selection / hover glow over the neutral border
+  ctx.save(); ctx.shadowBlur=0;
+  ctx.drawImage(paintCardLayer(cardPage),CARD_STRIP.x,CARD_STRIP.y);
+  ctx.restore();
+  const hi=highlightAsset;
+  for(let i=0;i<PAGE_SIZE;i++){
+    const b=BTN_CLIPS[i];
+    if(cardPage*PAGE_SIZE+i>=CARD_N) continue;
+    if(cardPage*PAGE_SIZE+i===hi){
+      glassFill(ctx,b.x,b.y,b.w,b.h,36,'rgba(255,255,255,0.12)');
+      glowStroke(ctx,b.x,b.y,b.w,b.h,36,'rgba(120,220,255,0.98)',4,22);
+    }else if(panelHoverBtn===('clip'+i)){
+      glowStroke(ctx,b.x,b.y,b.w,b.h,36,'rgba(190,235,255,0.85)',3,14);
+    }
+  }
+  if(panelHoverBtn==='add') glowStroke(ctx,BTN_ADD.x,BTN_ADD.y,BTN_ADD.w,BTN_ADD.h,36,'rgba(170,235,255,0.95)',2,12);
+
+  // page chevrons + dots
+  for(const [nm,b,dir] of [['prev',BTN_PREV,-1],['next',BTN_NEXT,1]]){
+    const en=cardPage+dir>=0 && cardPage+dir<PAGE_N, hov=panelHoverBtn===nm && en;
+    const cx=b.x+b.w/2, cy=b.y+b.h/2;
+    ctx.save(); ctx.globalAlpha=en?1:0.28; ctx.shadowBlur=0;
+    ctx.beginPath(); ctx.arc(cx,cy,b.w/2-6,0,Math.PI*2); ctx.fillStyle=hov?'rgba(190,235,255,0.34)':'rgba(255,255,255,0.18)'; ctx.fill();
+    ctx.restore();
+    ctx.save(); ctx.globalAlpha=en?1:0.28;
+    ctx.shadowColor=hov?'rgba(140,225,255,0.95)':'rgba(255,255,255,0)'; ctx.shadowBlur=hov?14:0;
+    ctx.strokeStyle=hov?'rgba(150,230,255,0.98)':'rgba(255,255,255,0.65)'; ctx.lineWidth=hov?3:2;
+    ctx.beginPath(); ctx.arc(cx,cy,b.w/2-6,0,Math.PI*2); ctx.stroke();
+    ctx.shadowBlur=0; ctx.strokeStyle='#fff'; ctx.lineWidth=6; ctx.lineCap='round'; ctx.lineJoin='round';
+    ctx.beginPath(); ctx.moveTo(cx-dir*7,cy-17); ctx.lineTo(cx+dir*8,cy); ctx.lineTo(cx-dir*7,cy+17); ctx.stroke();
+    ctx.restore();
+  }
+  for(let i=0;i<PAGE_N;i++){
+    const dx=900+(i-(PAGE_N-1)/2)*DOT_STEP, on=i===cardPage, hov=panelHoverBtn==='dot'+i;
+    ctx.save(); ctx.shadowBlur=on?10:0; ctx.shadowColor='rgba(150,225,255,0.95)';
+    ctx.beginPath(); ctx.arc(dx,DOT_Y,on?8:(hov?7:5.5),0,Math.PI*2);
+    ctx.fillStyle=on?'rgba(160,230,255,0.98)':(hov?'rgba(255,255,255,0.95)':'rgba(255,255,255,0.5)'); ctx.fill();
+    ctx.restore();
+  }
+
+  // music volume row: only while music is on, same look as the Panel opacity row
+  if(musicOn){
+    paintSliderChrome(ctx,VBAR,VSLIDER,'Music volume',drawSpeaker);
+    ctx.shadowColor='rgba(20,40,60,0.35)'; ctx.shadowBlur=4;
+    paintSliderValue(ctx,VSLIDER,musicVol,Math.round(musicVol*100));
+  }
+  // panel opacity slider fill, knob, percentage
+  ctx.shadowColor='rgba(20,40,60,0.35)'; ctx.shadowBlur=4;
+  paintSliderValue(ctx,SLIDER,(panelOpacity-OPACITY_MIN)/(OPACITY_MAX-OPACITY_MIN),Math.round(panelOpacity*100));
+}
+
+function paintPanel(){
+  const ctx=panelC.getContext('2d');
+  const key=(objs[2]&&objs[2].active?1:0)+'';   // cards live in per-page cached layers; static = glass chrome + add pill state
+  if(key!==panelStaticKey){ paintPanelStatic(); panelStaticKey=key; panelPerf.staticPaints++; }
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.globalCompositeOperation='copy';
+  ctx.drawImage(panelStatic,0,0);
+  ctx.globalCompositeOperation='source-over';
+  paintPanelDynamic(ctx);
+  panelPerf.paints++;
+}
+// ---- panel repaint/upload scheduling ----
+// uploadPanel() only marks the panel dirty. flushPanel() runs once per frame (before drawing)
+// and repaints + uploads only if the panel's visual state changed since the last upload.
+const panelPerf={requests:0, paints:0, staticPaints:0, uploads:0, partialUploads:0, paintMs:0, uploadMs:0, skippedFlushes:0};
+let panelDirty=true, panelUploadedKey=null, panelForceFullUpload=true;
+let musicOn=false;
+function panelVisualKey(){
+  const has3=(objs[2]&&objs[2].active)?1:0;
+  // fields (index): 0 hover, 1 highlight, 2 has3, 3 opacity, 4 clock, 5 music, 6 volume, 7 page, 8 thumbs of visible page
+  return [panelHoverBtn||'-', highlightAsset, has3, panelOpacity.toFixed(4), clockText(), musicOn?1:0,
+          musicVol.toFixed(4), cardPage, pageThumbSig(cardPage)].join('|');
+}
+function tickPanelClock(){ /* clock is part of panelVisualKey(); flushPanel() notices minute changes */ }
+function uploadPanel(){ panelDirty=true; panelPerf.requests++; }
+function uploadPanelTexture(rects){
+  const ctx=panelC.getContext('2d');
+  gl.bindTexture(gl.TEXTURE_2D,panelTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,0); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,1);
+  if(!rects){
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,1);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,panelC);
+    panelPerf.uploads++;
+  }else{
+    // v13: partial uploads must use the SAME flip as the full upload. Full uploads use
+    // UNPACK_FLIP_Y, so texture row 0 holds the canvas BOTTOM row and the stored rows run bottom-to-top.
+    // With FLIP_Y off, an ImageData sub-rect (top-to-bottom rows) landed in the right place but vertically
+    // mirrored inside it (v12: Music pill + card labels upside down after the first partial update).
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,1);
+    for(const r of rects){
+      const img=ctx.getImageData(r.x,r.y,r.w,r.h);
+      // a canvas rect starting at y lands at texture y = H - (y + h).
+      gl.texSubImage2D(gl.TEXTURE_2D,0,r.x,PANEL_CH-(r.y+r.h),r.w,r.h,gl.RGBA,gl.UNSIGNED_BYTE,img.data);
+      panelPerf.partialUploads++;
+    }
+  }
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,0); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,0);
+}
+function flushPanel(){
+  const key=panelVisualKey();
+  if(!panelDirty && key===panelUploadedKey){ panelPerf.skippedFlushes++; return; }
+  const prev=panelUploadedKey;
+  panelDirty=false;
+  let t0=performance.now();
+  const staticBefore=panelPerf.staticPaints;
+  paintPanel();
+  panelPerf.paintMs+=performance.now()-t0;
+  t0=performance.now();
+  let rects=null;
+  if(!panelForceFullUpload && prev && panelPerf.staticPaints===staticBefore){
+    rects=changedRects(prev.split('|'), key.split('|'));
+  }
+  if(!rects || rects.length) uploadPanelTexture(rects);
+  panelForceFullUpload=false;
+  panelPerf.uploadMs+=performance.now()-t0;
+  panelUploadedKey=key;
+}
+// Which canvas regions differ between two visual-state keys. null => full upload, [] => nothing to upload.
+const padRect=(r,m)=>({x:r.x-m,y:r.y-m,w:r.w+2*m,h:r.h+2*m});
+function changedRects(a,b){
+  const rects=[];
+  const pageChanged = a[7]!==b[7] || a[8]!==b[8];
+  const hovA=a[0], hovB=b[0], hovChanged=hovA!==hovB;
+  const hovered=nm=>hovA===nm||hovB===nm;
+  if(a[2]!==b[2]) return null;                 // window C added/removed: static layer repainted
+  if(pageChanged){                             // page flip / thumbnail arrival: strip + chevrons + dots
+    rects.push(CARD_STRIP, padRect(BTN_PREV,10), padRect(BTN_NEXT,10), DOTS_RECT);
+  }else{
+    // per-slot card glow: only the slots whose hover/selection changed
+    const pg=+b[7];
+    for(let k=0;k<PAGE_SIZE;k++){
+      const i=pg*PAGE_SIZE+k;
+      if(i>=CARD_N) continue;
+      if(hovered('clip'+k) || (a[1]!==b[1] && (+a[1]===i || +b[1]===i))) rects.push(padRect(BTN_CLIPS[k],30));
+    }
+    if(hovChanged){
+      if(hovered('prev')) rects.push(padRect(BTN_PREV,10));
+      if(hovered('next')) rects.push(padRect(BTN_NEXT,10));
+      if((hovA&&hovA.startsWith('dot'))||(hovB&&hovB.startsWith('dot'))) rects.push(DOTS_RECT);
+    }
+  }
+  if(hovered('add') && hovChanged) rects.push(padRect(BTN_ADD,24));
+  if(a[4]!==b[4]) rects.push({x:PANEL_CW/2-160,y:30,w:320,h:76});                                   // clock
+  if(a[5]!==b[5] || (hovChanged && hovered('music'))) rects.push(padRect(BTN_MUSIC,24));            // music pill
+  if(a[5]!==b[5]) rects.push(padRect(VBAR,34));                                                      // volume bar appears / disappears
+  if(a[6]!==b[6] && b[5]==='1') rects.push({x:VSLIDER.x-40,y:VSLIDER.y-40,w:(PANEL_CW-100)-(VSLIDER.x-40),h:100});   // volume knob + %
+  if(a[3]!==b[3]) rects.push({x:SLIDER.x-40,y:SLIDER.y-40,w:(PANEL_CW-100)-(SLIDER.x-40),h:100});    // opacity knob + %
+  if(!rects.length) return a.slice(1).join('|')===b.slice(1).join('|') ? [] : null;   // hover on a non-visual spot => nothing; anything else unknown => safe full upload
+  return rects.map(r=>{
+    const x=Math.max(0,Math.floor(r.x)), y=Math.max(0,Math.floor(r.y));
+    return {x,y,w:Math.min(PANEL_CW,Math.ceil(r.x+r.w))-x,h:Math.min(PANEL_CH,Math.ceil(r.y+r.h))-y};
+  });
+}
+// resize-icon texture (four-arrow expand) for grip-resize
+const iconC=document.createElement('canvas'); iconC.width=128; iconC.height=128;
+(function(){
+  const ctx=iconC.getContext('2d'); ctx.clearRect(0,0,128,128);
+  ctx.translate(64,64); ctx.fillStyle='#ffd056'; ctx.strokeStyle='#ffd056'; ctx.lineWidth=8; ctx.lineCap='round'; ctx.lineJoin='round';
+  function arrow(ang){ ctx.save(); ctx.rotate(ang);
+    ctx.beginPath(); ctx.moveTo(0,-8); ctx.lineTo(0,-44); ctx.moveTo(-12,-30); ctx.lineTo(0,-46); ctx.lineTo(12,-30); ctx.stroke();
+    ctx.restore(); }
+  arrow(0); arrow(Math.PI/2); arrow(Math.PI); arrow(-Math.PI/2);
+})();
+const iconTex=makeTex();
+gl.bindTexture(gl.TEXTURE_2D,iconTex);
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,1); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,1);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,iconC);
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,0); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,0);
+
+// ---- mat4 (column-major) ----
+const I=()=>new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+function mul(a,b){const o=new Float32Array(16);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++)
+    o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];
+  return o}
+function invertRT(m){
+  const o=new Float32Array(16);
+  o[0]=m[0];o[1]=m[4];o[2]=m[8];
+  o[4]=m[1];o[5]=m[5];o[6]=m[9];
+  o[8]=m[2];o[9]=m[6];o[10]=m[10];
+  o[3]=o[7]=o[11]=0;o[15]=1;
+  o[12]=-(o[0]*m[12]+o[4]*m[13]+o[8]*m[14]);
+  o[13]=-(o[1]*m[12]+o[5]*m[13]+o[9]*m[14]);
+  o[14]=-(o[2]*m[12]+o[6]*m[13]+o[10]*m[14]);
+  return o}
+function yawRT(x,y,z,yaw){
+  const c=Math.cos(yaw),s=Math.sin(yaw);
+  return new Float32Array([c,0,-s,0,  0,1,0,0,  s,0,c,0,  x,y,z,1]);
+}
+function scaleM(sx,sy){return new Float32Array([sx,0,0,0, 0,sy,0,0, 0,0,1,0, 0,0,0,1])}
+function perspective(fovy,asp,n,f){
+  const t=1/Math.tan(fovy/2),c=-(f+n)/(f-n),d=-2*f*n/(f-n);
+  return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,c,-1, 0,0,d,0]);
+}
+function lookAt(ex,ey,ez,cx,cy,cz){
+  let zx=ex-cx,zy=ey-cy,zz=ez-cz,l=Math.hypot(zx,zy,zz)||1;zx/=l;zy/=l;zz/=l;
+  let xx=zz,xy=0,xz=-zx;l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;
+  const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;
+  return new Float32Array([xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+    -(xx*ex+xy*ey+xz*ez),-(yx*ex+yy*ey+yz*ez),-(zx*ex+zy*ey+zz*ez),1]);
+}
+function axesOf(m){return {r:[m[0],m[1],m[2]], u:[m[4],m[5],m[6]], f:[m[8],m[9],m[10]], p:[m[12],m[13],m[14]]}}
+function objDrawM(o){return mul(o.rt, scaleM(o.bw*o.scale, o.bh*o.scale))}
+function v3sub(a,b){return [a[0]-b[0],a[1]-b[1],a[2]-b[2]]}
+function v3len(a){return Math.hypot(a[0],a[1],a[2])}
+function v3norm(a){const l=v3len(a)||1;return [a[0]/l,a[1]/l,a[2]/l]}
+function v3cross(a,b){return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]}
+
+function drawTextured(P,V,M,texture,mode,hover,eye,keyed,texW,vp,depthWrite,opacity,bz){
+  gl.viewport(vp.x,vp.y,vp.width,vp.height);
+  gl.useProgram(prog);gl.bindVertexArray(vao);
+  gl.uniformMatrix4fv(uP,false,P);gl.uniformMatrix4fv(uV,false,V);gl.uniformMatrix4fv(uM,false,M);
+  gl.uniform1f(uMode,mode);gl.uniform1f(uHover,hover);gl.uniform1f(uEye,eye);
+  gl.uniform1f(uEps,1.5/Math.max(texW,2)); gl.uniform1f(uKeyed,keyed?1:0);
+  gl.uniform1f(uKey,KEY); gl.uniform2f(uSmoothU,SMOOTH[0],SMOOTH[1]);
+  gl.uniform1f(uOpacity, opacity==null?1:opacity);
+  gl.uniform1f(uPanelFloor, PANEL_BAR_FLOOR);
+  if(musicOn) gl.uniform2f(uFloorY,0.2667,0.2833); else gl.uniform2f(uFloorY,0.1617,0.1783);
+  if(bz){
+    gl.uniform1f(uBezel,1);
+    gl.uniform2f(uOuter,bz.ow,bz.oh); gl.uniform2f(uInner,bz.iw,bz.ih); gl.uniform2f(uInset,BEZEL.feather,0);
+    gl.uniform4f(uBz,BEZEL.alpha,BEZEL.glow,BEZEL.corner*bz.s,BEZEL.innerShadow);
+  }else{
+    gl.uniform1f(uBezel,0);
+    gl.uniform2f(uOuter,1,1); gl.uniform2f(uInner,1,1); gl.uniform2f(uInset,0,0); gl.uniform4f(uBz,0,0,0,0);
+  }
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,texture);gl.uniform1i(uTex,0);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.depthMask(!!depthWrite);
+  gl.disable(gl.CULL_FACE);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  gl.depthMask(true);
+}
+
+// objs[0]=window A, [1]=window B, [2]=window C, [3]=control panel, [4..8]=particle clouds
+const objs=[];
+const grabs=new Map();
+const sliderDrags=new Map();
+let placed=false, hoverIndex=-1, resetHeld=false, panelHeld=false, stickHeld=false, lastXRTime=0;
+let xrSession=null, refSpace=null, lastViewerM=I();
+let focusWin=0, highlightAsset=0;
+const PANEL=3, WIN_C=2;
+const pointers=[]; // filled each frame
+let lastHands={jointCount:0, boneCount:0, alpha:0, grabbing:false, sources:0};
+
+function flatForward(m){let fx=-m[8],fz=-m[10];const l=Math.hypot(fx,fz)||1;return [fx/l,fz/l]}
+function dropGrabsOf(i){for(const [s,g] of grabs) if(g.index===i) grabs.delete(s)}
+function focusOrA(){ return (focusWin===WIN_C && !(objs[WIN_C]&&objs[WIN_C].active)) ? 0 : focusWin; }
+
+function applyAsset(win, ai){
+  const a=assets[ai]; if(!a||!win||win.kind!=='win') return;
+  win.asset=ai; win.tex=a.tex; win.bw=a.w; win.bh=a.h; win.key=a.key;
+  mediaSync();   // decode / play it now; assets no window shows are paused and later released
+}
+// ---- picker paging ----
+function setCardPage(p){
+  p=Math.max(0,Math.min(PAGE_N-1,p|0));
+  if(p!==cardPage){ cardPage=p; uploadPanel(); }
+}
+function stepCardPage(dir){ setCardPage(cardPage+dir); }
+function showPageOf(ai){ setCardPage(Math.floor(ai/PAGE_SIZE)); }   // keep the highlighted card's page visible
+function setHighlightAsset(ai){ highlightAsset=ai; showPageOf(ai); uploadPanel(); }
+function applyAssetToFocus(ai){
+  const i=focusOrA();
+  applyAsset(objs[i], ai);
+  focusWin=i; setHighlightAsset(ai);
+}
+function cycleAsset(win, dir){
+  if(!win||win.kind!=='win') return;
+  applyAsset(win, (win.asset+dir+assets.length)%assets.length);
+  setHighlightAsset(win.asset);
+}
+
+function placeInFront(viewerPose){
+  const m=viewerPose.transform.matrix, px=m[12],py=m[13],pz=m[14];
+  const [fx,fz]=flatForward(m);
+  const rx=-fz, rz=fx;
+  const cx=px+fx*DIST, cy=py, cz=pz+fz*DIST;
+  const yaw=Math.atan2(-fx,-fz);
+  const slots=[[-OFFSET,-TOE],[+OFFSET,+TOE]];
+  for(let i=0;i<2;i++){
+    const [off,toe]=slots[i];
+    applyAsset(objs[i], i);
+    objs[i].rt=yawRT(cx+rx*off, cy, cz+rz*off, yaw+toe);
+    objs[i].scale=1; objs[i].active=true;
+  }
+  objs[WIN_C].active=false; objs[WIN_C].scale=1; dropGrabsOf(WIN_C);
+  clearFx();   // A/X reset removes every particle cloud
+  const pd=DIST-0.05;
+  objs[PANEL].rt=yawRT(px+fx*pd, py-1.02, pz+fz*pd, yaw);
+  objs[PANEL].scale=1; objs[PANEL].active=true;
+  focusWin=0; highlightAsset=0; showPageOf(0);
+  panelOpacity=1;   // A/X reset: panel back to fully visible
+  placed=true; uploadPanel();
+}
+function showPanelNearGaze(){
+  const m=lastViewerM, [fx,fz]=flatForward(m);
+  objs[PANEL].rt=yawRT(m[12]+fx*1.0, m[13]-1.02, m[14]+fz*1.0, Math.atan2(-fx,-fz));
+  objs[PANEL].scale=1; objs[PANEL].active=true;
+}
+function hidePanel(){ objs[PANEL].active=false; dropGrabsOf(PANEL) }
+
+function overlapsWin(cand, o, nw, nh){
+  if(!o.active) return false;
+  const a=axesOf(o.rt), dx=a.p[0]-cand[0], dy=a.p[1]-cand[1], dz=a.p[2]-cand[2];
+  const lat=Math.hypot(dx,dz);
+  return lat < (o.bw*o.scale+nw)/2+0.05 && Math.abs(dy) < (o.bh*o.scale+nh)/2+0.05;
+}
+function spawnWindowC(){
+  const m=lastViewerM, px=m[12],py=m[13],pz=m[14], [fx,fz]=flatForward(m), rx=-fz, rz=fx;
+  applyAsset(objs[WIN_C], highlightAsset);
+  const nw=objs[WIN_C].bw, nh=objs[WIN_C].bh;
+  const cands=[[0,0],[2.0,0],[-2.0,0],[0,1.2],[0,-1.2]];
+  let pick=cands[1];
+  for(const [lat,up] of cands){
+    const p=[px+fx*1.5+rx*lat, py+up, pz+fz*1.5+rz*lat];
+    if(!overlapsWin(p,objs[0],nw,nh) && !overlapsWin(p,objs[1],nw,nh)){pick=[lat,up];break}
+  }
+  const x=px+fx*1.5+rx*pick[0], y=py+pick[1], z=pz+fz*1.5+rz*pick[0];
+  objs[WIN_C].rt=yawRT(x,y,z,Math.atan2(px-x,pz-z));
+  objs[WIN_C].scale=1; objs[WIN_C].active=true;
+  focusWin=WIN_C; uploadPanel();
+}
+function removeWindowC(){
+  objs[WIN_C].active=false; dropGrabsOf(WIN_C);
+  if(focusWin===WIN_C) focusWin=0;
+  uploadPanel();
+}
+function toggleWindowC(){ if(objs[WIN_C].active) removeWindowC(); else spawnWindowC() }
+
+
+// ---- v16: grabbable particle clouds (Fireflies, Spores, Snow, Embers, Sparkles, Heavy Rain) ----
+// One GPU point cloud per object: positions, blink and drift are computed in the vertex shader from
+// time + per-point seeds, so there is no per-frame CPU or buffer work. Additive glow, depth-tested
+// against the windows, drawn after them and before the panel. Each cloud is a 0.6 m volume (scales 0.3-4x)
+// with a spherical grab/hover target; the motion stays world-up even when the cloud is moved or turned.
+const FXVS=`#version 300 es
+precision highp float;
+layout(location=0) in vec4 aSeed;
+uniform mat4 uP,uV; uniform vec3 uCenter; uniform float uSize, uScale, uTime, uKind, uAge, uPxPerM, uPulse; uniform vec4 uPhase;
+out vec4 vCol; flat out float vKind;
+float h(float x){ return fract(sin(x*127.1)*43758.5453); }
+void main(){
+  vec4 s=fract(aSeed+uPhase);
+  float t=uTime;
+  vec3 p; vec3 col; float a=1.0, sz=0.015;
+  if(uKind<0.5){            // fireflies: slow wander, soft blink
+    vec3 w=vec3(sin(t*(0.30+s.w*0.50)+s.x*40.0), sin(t*(0.25+s.x*0.50)+s.y*40.0), sin(t*(0.35+s.y*0.50)+s.z*40.0));
+    p=(s.xyz-0.5)*0.88+0.075*w+0.035*vec3(sin(t*1.7+s.z*30.0),sin(t*1.3+s.x*30.0),sin(t*1.9+s.y*30.0));
+    float b=0.5+0.5*sin(t*(0.8+s.w*1.6)+s.z*60.0);
+    a=0.04+0.96*b*b*b;
+    col=mix(vec3(0.72,1.0,0.22),vec3(1.0,0.86,0.30),s.y);
+    sz=0.024+0.010*s.w;
+  }else if(uKind<1.5){      // spores: gentle upward drift, cyan to violet
+    float y=fract(s.y+t*(0.010+0.020*s.w));
+    p=vec3(s.x-0.5+0.045*sin(t*0.5+s.z*30.0), y-0.5, s.z-0.5+0.045*sin(t*0.4+s.x*30.0));
+    a=smoothstep(0.0,0.14,y)*smoothstep(1.0,0.84,y)*(0.45+0.45*sin(t*0.9+s.x*50.0));
+    col=mix(vec3(0.20,0.90,1.0),vec3(0.70,0.40,1.0),s.w);
+    sz=0.011+0.010*s.x;
+  }else if(uKind<2.5){      // snow: slow fall, lateral sway
+    float y=1.0-fract(s.y+t*(0.030+0.040*s.w));
+    p=vec3(s.x-0.5+0.035*sin(t*0.8+s.z*20.0)+0.012*sin(t*2.1+s.w*40.0), y-0.5, s.z-0.5+0.035*sin(t*0.7+s.x*20.0));
+    a=smoothstep(0.0,0.10,y)*smoothstep(1.0,0.90,y)*0.85;
+    col=vec3(0.90,0.95,1.0);
+    sz=0.008+0.012*s.w*s.w;
+  }else if(uKind<3.5){      // embers: rise, cool from orange to red, flicker out
+    float life=fract(s.y+t*(0.060+0.080*s.w));
+    float spread=0.82*(1.0-0.45*life);
+    p=vec3((s.x-0.5)*spread+0.07*sin(t*2.0+s.z*30.0)*life, life-0.5, (s.z-0.5)*spread+0.07*sin(t*1.7+s.x*30.0)*life);
+    float fl=0.65+0.35*sin(t*(6.0+10.0*s.w)+s.x*80.0);
+    a=pow(1.0-life,0.5)*smoothstep(0.0,0.05,life)*fl*1.25;
+    col=mix(vec3(1.0,0.58,0.14),vec3(1.0,0.14,0.05),life);
+    sz=(0.015+0.011*s.w)*(1.0-0.5*life);
+  }else if(uKind<4.5){      // sparkles: static glints that flash
+    p=(s.xyz-0.5)+0.014*vec3(sin(t*0.6+s.x*30.0),sin(t*0.5+s.y*30.0),sin(t*0.7+s.z*30.0));
+    float tw=pow(max(0.0,sin(t*(1.0+2.0*s.w)+s.x*90.0)),10.0);
+    a=0.04+tw;
+    col=mix(vec3(1.0,1.0,1.0),vec3(0.70,0.86,1.0),s.y);
+    sz=0.008+0.026*tw;
+  }else{                    // rain: fast fall, slight slant, pale blue-white streaks
+    float life=fract(s.y+t*(0.32+0.26*s.w));
+    float slant=0.055*life;
+    p=vec3(s.x-0.5+slant+0.012*sin(t*3.0+s.z*40.0), 0.5-life, s.z-0.5+0.012*sin(t*2.0+s.x*40.0));
+    a=smoothstep(0.0,0.05,life)*smoothstep(1.0,0.93,life)*0.8;
+    col=vec3(0.72,0.85,1.0);
+    sz=0.012+0.008*s.w;
+  }
+  a*=uAge*uPulse;
+  vec3 wp=uCenter+p*uSize;
+  vec4 clip=uP*uV*vec4(wp,1.0);
+  gl_Position=clip;
+  gl_PointSize=clamp(sz*pow(uScale,0.6)*uPxPerM/max(clip.w,0.05), 1.5, 72.0);
+  vCol=vec4(col,a); vKind=uKind;
+}`;
+const FXFS=`#version 300 es
+precision highp float;
+in vec4 vCol; flat in float vKind; out vec4 o;
+void main(){
+  vec2 c=gl_PointCoord*2.0-1.0; float d=length(c);
+  if(d>1.0) discard;
+  if(vKind>4.5){ d=length(vec2(c.x*1.9, c.y*0.20)); }   // rain: stretch the glow into a vertical streak
+  float g=exp(-d*d*4.2)*(1.0-smoothstep(0.82,1.0,d));
+  if(vKind>3.5 && vKind<4.5){ float cr=(exp(-abs(c.x)*16.0)+exp(-abs(c.y)*16.0))*(1.0-d)*(1.0-d); g=g+0.7*cr; }
+  float a=g*vCol.a; if(a<0.004) discard;
+  o=vec4(vCol.rgb*a, a);   // premultiplied, added over passthrough
+}`;
+const fxProg=(function(){
+  const vs=sh(gl.VERTEX_SHADER,FXVS), fs=sh(gl.FRAGMENT_SHADER,FXFS), pr=gl.createProgram();
+  gl.attachShader(pr,vs); gl.attachShader(pr,fs); gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS)) console.error('fx link',gl.getProgramInfoLog(pr));
+  return pr;
+})();
+const fxU={}; for(const n of ['uP','uV','uCenter','uSize','uScale','uTime','uKind','uAge','uPxPerM','uPulse','uPhase']) fxU[n]=gl.getUniformLocation(fxProg,n);
+const FX_MAXN=Math.max(...FX_DEFS.map(d=>d.n));
+const fxVAO=gl.createVertexArray(), fxBuf=gl.createBuffer();
+(function(){
+  const seed=new Float32Array(FX_MAXN*4); let sd=1234567;
+  const rnd=()=>{ sd=sd+0x6D2B79F5|0; let t=Math.imul(sd^sd>>>15,1|sd); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; };
+  for(let i=0;i<seed.length;i++) seed[i]=rnd();
+  gl.bindVertexArray(fxVAO); gl.bindBuffer(gl.ARRAY_BUFFER,fxBuf); gl.bufferData(gl.ARRAY_BUFFER,seed,gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0);
+  gl.bindVertexArray(null);
+})();
+const FX0=4;   // objs[4..8] are the five cloud slots
+const fxClock0=performance.now(); let fxTimeOverride=null, fxSerial=0;
+function fxTime(){ return fxTimeOverride!=null ? fxTimeOverride : (performance.now()-fxClock0)/1000; }
+function fxActive(){ const r=[]; for(let i=FX0;i<FX0+MAX_FX;i++) if(objs[i]&&objs[i].active) r.push(i); return r; }
+function fxPointsUsed(){ let n=0; for(const i of fxActive()) n+=objs[i].n; return n; }
+function removeFx(i){
+  const o=objs[i]; if(!o||o.kind!=='fx'||!o.active) return false;
+  o.active=false; dropGrabsOf(i);
+  if(hoverIndex===i) hoverIndex=-1;
+  return true;
+}
+function clearFx(){ for(const i of fxActive()) removeFx(i); }
+function spawnFx(kindIdx, at){
+  const def=FX_DEFS[kindIdx]; if(!def) return -1;
+  // cap: 5 clouds and 5000 points in total; the oldest cloud makes room
+  for(;;){
+    const act=fxActive();
+    if(act.length<MAX_FX && fxPointsUsed()+def.n<=MAX_FX_POINTS) break;
+    let oldest=act[0]; for(const i of act) if(objs[i].born<objs[oldest].born) oldest=i;
+    removeFx(oldest);
+  }
+  let slot=-1; for(let i=FX0;i<FX0+MAX_FX;i++) if(!objs[i].active){ slot=i; break; }
+  const m=lastViewerM, px=m[12],py=m[13],pz=m[14], [fx,fz]=flatForward(m), rx=-fz, rz=fx;
+  let pos;
+  if(at) pos=at.slice();
+  else{
+    // about 1 m in front at eye height; step sideways/up to a free spot if another cloud is already there
+    const cands=[[0,0],[0.62,0],[-0.62,0],[0.31,0.58],[-0.31,0.58],[0,-0.6],[0.93,0.3],[-0.93,0.3]];
+    const others=fxActive().map(i=>axesOf(objs[i].rt).p);
+    pos=null;
+    for(const [lat,up] of cands){
+      const c=[px+fx*1.0+rx*lat, py+up, pz+fz*1.0+rz*lat];
+      if(others.every(q=>Math.hypot(q[0]-c[0],q[1]-c[1],q[2]-c[2])>0.58)){ pos=c; break; }
+    }
+    if(!pos) pos=[px+fx*1.0, py+0.3, pz+fz*1.0];
+  }
+  const o=objs[slot];
+  o.rt=yawRT(pos[0],pos[1],pos[2],Math.atan2(-fx,-fz)); o.scale=1; o.active=true;
+  o.fx=def.id; o.kind='fx'; o.kindIdx=kindIdx; o.n=def.n; o.born=++fxSerial; o.t0=fxTime();
+  o.phase=[Math.random(),Math.random(),Math.random(),Math.random()];
+  dropGrabsOf(slot);
+  return slot;
+}
+function fxHitR(o){ return FX_HIT_R*o.scale; }
+function fxCenter(o){ return axesOf(o.rt).p; }
+function fxRayHit(o, origin, d){
+  const c=fxCenter(o), R=fxHitR(o);
+  const ox=origin[0]-c[0], oy=origin[1]-c[1], oz=origin[2]-c[2];
+  const b=ox*d[0]+oy*d[1]+oz*d[2], cc=ox*ox+oy*oy+oz*oz-R*R, disc=b*b-cc;
+  if(disc<0) return null;
+  const sq=Math.sqrt(disc); let t=-b-sq; if(t<0.02) t=-b+sq;
+  if(t<0.02) return null;
+  return {t, point:[origin[0]+d[0]*t,origin[1]+d[1]*t,origin[2]+d[2]*t], local:[0,0]};
+}
+function fxNearPoint(o, pos){
+  const c=fxCenter(o), R=fxHitR(o);
+  const dx=pos[0]-c[0],dy=pos[1]-c[1],dz=pos[2]-c[2], L=Math.hypot(dx,dy,dz)||1e-6;
+  const k=Math.min(1,R/L);
+  return {d:Math.max(0,L-R), point:[c[0]+dx*k,c[1]+dy*k,c[2]+dz*k]};
+}
+// the little remove button sits on the cloud's upper right, as seen from the viewer
+const FX_X_SIZE=0.075, FX_X_PICK=0.05;
+function fxXAnchor(o, viewerM){
+  const c=fxCenter(o), R=fxHitR(o), k=R*0.80*0.7071;
+  return [c[0]+viewerM[0]*k+viewerM[4]*k, c[1]+viewerM[1]*k+viewerM[5]*k, c[2]+viewerM[2]*k+viewerM[6]*k];
+}
+function rayPointDist(origin, d, q){
+  const ox=q[0]-origin[0], oy=q[1]-origin[1], oz=q[2]-origin[2];
+  const t=ox*d[0]+oy*d[1]+oz*d[2]; if(t<0.02) return 9;
+  return Math.hypot(ox-d[0]*t, oy-d[1]*t, oz-d[2]*t);
+}
+function fxXHit(o, origin, dir){ return rayPointDist(origin, v3norm(dir), fxXAnchor(o,lastViewerM))<=FX_X_PICK; }
+function drawFx(P,V,vp){
+  const act=fxActive(); if(!act.length) return;
+  gl.viewport(vp.x,vp.y,vp.width,vp.height);
+  gl.useProgram(fxProg); gl.bindVertexArray(fxVAO);
+  gl.uniformMatrix4fv(fxU.uP,false,P); gl.uniformMatrix4fv(fxU.uV,false,V);
+  gl.uniform1f(fxU.uPxPerM, P[5]*vp.height*0.5);
+  gl.uniform1f(fxU.uTime, fxTime());
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(false); gl.disable(gl.CULL_FACE);
+  for(const i of act){
+    const o=objs[i], c=fxCenter(o);
+    const age=Math.min(1,Math.max(0,(fxTime()-o.t0)/0.8));
+    gl.uniform3f(fxU.uCenter,c[0],c[1],c[2]);
+    gl.uniform1f(fxU.uSize,FX_SIZE*o.scale); gl.uniform1f(fxU.uScale,o.scale);
+    gl.uniform1f(fxU.uKind,o.kindIdx); gl.uniform1f(fxU.uAge,age*age*(3-2*age));
+    gl.uniform1f(fxU.uPulse, hoverVal(i)?1.25:1.0);   // a little brighter while pointed at or held
+    gl.uniform4f(fxU.uPhase,o.phase[0],o.phase[1],o.phase[2],o.phase[3]);
+    gl.drawArrays(gl.POINTS,0,o.n);
+  }
+  gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(true);
+  gl.bindVertexArray(null);
+}
+function grabsHold(i){ for(const g of grabs.values()) if(g.index===i) return true; return false; }
+// hover / grab outline and the remove button (drawn with the pointers, over everything)
+function drawFxOverlay(P,V,vp,viewerM){
+  const act=fxActive(); if(!act.length) return;
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(false);
+  for(const i of act){
+    const o=objs[i], hv=hoverVal(i); if(!hv) continue;
+    const c=fxCenter(o), R=fxHitR(o);
+    const col=hv===3?[1.0,0.78,0.18]:hv===2?[0.15,1.0,1.0]:[0.78,0.92,1.0];
+    const d=2*R*1.02;
+    drawGizmoQuad(P,V,billboardAt(c,d,d,viewerM),[col[0],col[1],col[2],0.10],2,vp);
+    drawGizmoQuad(P,V,billboardAt(c,d,d,viewerM),[col[0],col[1],col[2],hv===1?0.80:0.95],4,vp);
+    if(hv!==3){
+      let hot=false;
+      for(const p of pointers){ if(p.hit&&p.hit.idx===i&&(!p.isHand||p.rayOn)&&fxXHit(o,p.origin,p.dir)){ hot=true; break; } }
+      const xa=fxXAnchor(o,viewerM);
+      drawGizmoQuad(P,V,billboardAt(xa,FX_X_SIZE,FX_X_SIZE,viewerM),hot?[1.0,0.45,0.40,1]:[0.62,0.92,1.0,0.95],5,vp);
+    }
+  }
+  gl.depthMask(true);
+}
+
+// Extra grab/hover margin for the frosted bezel on opaque planet windows (0 for keyed Raincoat and the panel).
+function bezelMargin(o){ return (o.kind==='win' && !o.key) ? BEZEL.width*o.scale : 0; }
+function rayHit(o, origin, dir){
+  if(o.kind==='fx') return fxRayHit(o,origin,dir);
+  const a=axesOf(o.rt);
+  const bm=bezelMargin(o);
+  const hw=o.bw*o.scale/2+bm, hh=o.bh*o.scale/2+bm; // full quad, including keyed-out padding and the bezel
+  const denom=a.f[0]*dir[0]+a.f[1]*dir[1]+a.f[2]*dir[2];
+  if(Math.abs(denom)<1e-5) return null;
+  const t=((a.p[0]-origin[0])*a.f[0]+(a.p[1]-origin[1])*a.f[1]+(a.p[2]-origin[2])*a.f[2])/denom;
+  if(t<0.02) return null;
+  const hx=origin[0]+dir[0]*t-a.p[0], hy=origin[1]+dir[1]*t-a.p[1], hz=origin[2]+dir[2]*t-a.p[2];
+  const x=hx*a.r[0]+hy*a.r[1]+hz*a.r[2], y=hx*a.u[0]+hy*a.u[1]+hz*a.u[2];
+  if(Math.abs(x)<=hw+0.02 && Math.abs(y)<=hh+0.02) return {t, point:[origin[0]+dir[0]*t,origin[1]+dir[1]*t,origin[2]+dir[2]*t], local:[x,y]};
+  return null;
+}
+function rayPlane(o, origin, dir){
+  const a=axesOf(o.rt);
+  const denom=a.f[0]*dir[0]+a.f[1]*dir[1]+a.f[2]*dir[2];
+  if(Math.abs(denom)<1e-5) return null;
+  const t=((a.p[0]-origin[0])*a.f[0]+(a.p[1]-origin[1])*a.f[1]+(a.p[2]-origin[2])*a.f[2])/denom;
+  if(t<0.02) return null;
+  return {t, point:[origin[0]+dir[0]*t,origin[1]+dir[1]*t,origin[2]+dir[2]*t]};
+}
+function nearPoint(o, pos){
+  if(o.kind==='fx') return fxNearPoint(o,pos);
+  const a=axesOf(o.rt);
+  const bm=bezelMargin(o);
+  const hw=o.bw*o.scale/2+bm, hh=o.bh*o.scale/2+bm;
+  const dx=pos[0]-a.p[0],dy=pos[1]-a.p[1],dz=pos[2]-a.p[2];
+  const x=Math.max(-hw,Math.min(hw, dx*a.r[0]+dy*a.r[1]+dz*a.r[2]));
+  const y=Math.max(-hh,Math.min(hh, dx*a.u[0]+dy*a.u[1]+dz*a.u[2]));
+  const q=[a.p[0]+a.r[0]*x+a.u[0]*y, a.p[1]+a.r[1]*x+a.u[1]*y, a.p[2]+a.r[2]*x+a.u[2]*y];
+  return {d:Math.hypot(pos[0]-q[0],pos[1]-q[1],pos[2]-q[2]), point:q};
+}
+function pickAlongRay(origin, dirIn){
+  const d=dirIn.slice(), dl=Math.hypot(d[0],d[1],d[2])||1; d[0]/=dl;d[1]/=dl;d[2]/=dl;
+  let best=null;
+  for(let i=0;i<objs.length;i++){
+    if(!objs[i].active) continue;
+    const h=rayHit(objs[i],origin,d);
+    if(h && (!best||h.t<best.t)) best={idx:i,t:h.t,point:h.point};
+  }
+  return best;
+}
+function pickNearest(pos){
+  let best=null, bd=GRAB_NEAR;
+  for(let i=0;i<objs.length;i++){
+    if(!objs[i].active) continue;
+    const n=nearPoint(objs[i],pos);
+    if(n.d<=bd){bd=n.d;best={idx:i,point:n.point}}
+  }
+  return best;
+}
+function poseMat(frame, source, preferGrip){
+  const space=(preferGrip&&source.gripSpace)||source.targetRaySpace||source.gripSpace;
+  if(!space) return null;
+  try{const p=frame.getPose(space,refSpace); return p?p.transform.matrix:null}catch(e){return null}
+}
+function pickFor(frame, source){
+  const ray=poseMat(frame,source,false);
+  if(ray){
+    const h=pickAlongRay([ray[12],ray[13],ray[14]],[-ray[8],-ray[9],-ray[10]]);
+    if(h) return h;
+  }
+  const g=poseMat(frame,source,true)||ray;
+  return g?pickNearest([g[12],g[13],g[14]]):null;
+}
+// ---- background music (own <audio>, separate from the muted video elements) ----
+let musicEl=null;
+function ensureMusic(){
+  if(musicEl) return musicEl;
+  musicEl=new Audio();
+  musicEl.src='assets/music.mp3';
+  musicEl.loop=true; musicEl.preload='auto'; musicEl.volume=musicVol;
+  return musicEl;
+}
+function setMusic(on){
+  const a=ensureMusic();
+  musicOn=!!on;
+  if(a){
+    if(musicOn){ const pr=a.play(); if(pr&&pr.catch) pr.catch(e=>console.warn('music play blocked',e&&e.message)); }
+    else a.pause();
+  }
+  const btn=document.getElementById('musicBtn');
+  if(btn) btn.textContent=musicOn?'♪ Music: On':'♪ Music: Off';
+  const vw=document.getElementById('volWrap'); if(vw) vw.style.display=musicOn?'inline-block':'none';
+  uploadPanel();
+}
+function toggleMusic(){ setMusic(!musicOn); }
+// Music volume (0..1, default 0.6). Drives the music <audio>.volume only; the planet/raincoat videos stay muted.
+// It persists across music off/on; the panel row and the 2D slider are hidden while music is off.
+function setMusicVolume(v){
+  musicVol=Math.max(0,Math.min(1,v));
+  if(musicEl) musicEl.volume=musicVol;
+  const r=document.getElementById('volRange'); if(r) r.value=Math.round(musicVol*100);
+  const t=document.getElementById('volPct'); if(t) t.textContent=Math.round(musicVol*100)+'%';
+  uploadPanel();
+}
+function volumeFromCanvasX(cx){ return Math.max(0,Math.min(1,(cx-VSLIDER.x)/VSLIDER.w)); }
+// ---- Ezra's greeting (own <audio>; plays once each time the Raincoat window appears) ----
+let voiceEl=null, rainWasShown=false;
+function ensureVoice(){
+  if(voiceEl) return voiceEl;
+  voiceEl=new Audio();
+  voiceEl.src='assets/voice-greeting.mp3';
+  voiceEl.preload='auto'; voiceEl.volume=0.9;
+  return voiceEl;
+}
+function greetEzra(){
+  const a=ensureVoice(); if(!a) return;
+  try{ a.currentTime=0; const pr=a.play(); if(pr&&pr.catch) pr.catch(()=>{}); }catch(e){}
+}
+
+function panelButtonAt(o, point){
+  const a=axesOf(o.rt);
+  const dx=point[0]-a.p[0],dy=point[1]-a.p[1],dz=point[2]-a.p[2];
+  const x=dx*a.r[0]+dy*a.r[1]+dz*a.r[2], y=dx*a.u[0]+dy*a.u[1]+dz*a.u[2];
+  const cx=(x/(o.bw*o.scale)+0.5)*PANEL_CW, cy=(0.5-y/(o.bh*o.scale))*PANEL_CH;
+  const inR=b=>cx>=b.x&&cx<=b.x+b.w&&cy>=b.y&&cy<=b.y+b.h;
+  if(inR(BTN_CLOSE) || inR(BTN_CLOSE_TOP)) return 'close';
+  if(inR(BTN_MUSIC)) return 'music';
+  if(inR(BTN_ADD)) return 'add';
+  for(let i=0;i<PAGE_SIZE;i++) if(cardPage*PAGE_SIZE+i<CARD_N && inR(BTN_CLIPS[i])) return 'clip'+i;
+  if(cardPage>0 && inR(BTN_PREV)) return 'prev';
+  if(cardPage<PAGE_N-1 && inR(BTN_NEXT)) return 'next';
+  for(let i=0;i<PAGE_N;i++) if(inR(BTN_DOTS[i])) return 'dot'+i;
+  if(musicOn && inR(VSLIDER_HIT)) return 'vslider';
+  if(inR(SLIDER_HIT)) return 'slider';
+  return null;
+}
+function panelCanvasXY(o, point){
+  const a=axesOf(o.rt);
+  const dx=point[0]-a.p[0],dy=point[1]-a.p[1],dz=point[2]-a.p[2];
+  const x=dx*a.r[0]+dy*a.r[1]+dz*a.r[2], y=dx*a.u[0]+dy*a.u[1]+dz*a.u[2];
+  return {cx:(x/(o.bw*o.scale)+0.5)*PANEL_CW, cy:(0.5-y/(o.bh*o.scale))*PANEL_CH};
+}
+function pressButton(pick){
+  if(!pick||pick.idx!==PANEL) return null;
+  const b=panelButtonAt(objs[PANEL],pick.point);
+  if(b==='close'){hidePanel();return b}
+  if(b==='add'){toggleWindowC();return b}
+  if(b==='music'){toggleMusic();return b}
+  if(b&&b.startsWith('clip')){ const ci=cardPage*PAGE_SIZE+(+b.slice(4)); if(ci>=ASSET_N) spawnFx(ci-ASSET_N); else applyAssetToFocus(ci); return b; }
+  if(b==='prev'){ stepCardPage(-1); return b; }
+  if(b==='next'){ stepCardPage(1); return b; }
+  if(b&&b.startsWith('dot')){ setCardPage(+b.slice(3)); return b; }
+  if(b==='slider'){
+    const xy=panelCanvasXY(objs[PANEL], pick.point);
+    setFocusOpacity(sliderValueFromCanvasX(xy.cx));
+    uploadPanel();
+    return b;
+  }
+  if(b==='vslider'){
+    const xy=panelCanvasXY(objs[PANEL], pick.point);
+    setMusicVolume(volumeFromCanvasX(xy.cx));
+    return b;
+  }
+  return null;
+}
+function beginGrab(frame, source){
+  if(!source||!placed||grabs.has(source)) return;
+  const pick=pickFor(frame,source); if(!pick) return;
+  const pressed=pressButton(pick);
+  if(pressed==='slider'||pressed==='vslider'){ sliderDrags.set(source,pressed); return; }
+  if(pressed) return;
+  const idx=pick.idx;
+  if(objs[idx].kind==='fx'){   // trigger on the little ✕ removes the cloud instead of grabbing it
+    const ray=poseMat(frame,source,false);
+    if(ray && fxXHit(objs[idx],[ray[12],ray[13],ray[14]],[-ray[8],-ray[9],-ray[10]])){ removeFx(idx); return; }
+  }
+  for(const [s,g] of grabs){ if(g.index===idx) grabs.delete(s); }
+  const C=poseMat(frame,source,true); if(!C) return;
+  grabs.set(source,{index:idx, offset:mul(invertRT(C),objs[idx].rt), scaling:false, startScale:1, startDist:0, stickLatched:0});
+  if(objs[idx].kind==='win'){ focusWin=idx; setHighlightAsset(objs[idx].asset); }
+}
+function endGrab(source){ if(source){ grabs.delete(source); sliderDrags.delete(source); } }
+function updateSliderDrags(frame){
+  if(!sliderDrags.size || !objs[PANEL] || !objs[PANEL].active) return;
+  for(const [source,kind] of sliderDrags){
+    const ray=poseMat(frame,source,false);
+    if(!ray) continue;
+    const origin=[ray[12],ray[13],ray[14]];
+    const dir=v3norm([-ray[8],-ray[9],-ray[10]]);
+    const rp=rayPlane(objs[PANEL], origin, dir);
+    if(!rp) continue;
+    const xy=panelCanvasXY(objs[PANEL], rp.point);
+    if(kind==='vslider'){ if(musicOn) setMusicVolume(volumeFromCanvasX(xy.cx)); }
+    else setFocusOpacity(sliderValueFromCanvasX(xy.cx));
+  }
+  uploadPanel();
+}
+function gripPressed(source){
+  const b=source.gamepad&&source.gamepad.buttons&&source.gamepad.buttons[1];
+  return !!(b&&(b.pressed||b.value>GRIP_THRESH));
+}
+function headPos(viewerPose){const m=viewerPose.transform.matrix;return [m[12],m[13],m[14]]}
+function stickAxis(gp, primary, fallback){
+  const a=gp&&gp.axes||[];
+  let v=0;
+  if(a.length>primary)v=a[primary];
+  if((Math.abs(v)<DEADZONE)&&a.length>fallback&&Math.abs(a[fallback])>Math.abs(v))v=a[fallback];
+  if(Math.abs(v)<DEADZONE)return 0;
+  return Math.sign(v)*(Math.abs(v)-DEADZONE)/(1-DEADZONE);
+}
+function scaleLimits(o){ return o.kind==='panel' ? [PANEL_SCALE_MIN,PANEL_SCALE_MAX] : [SCALE_MIN,SCALE_MAX]; }   // windows and particle clouds: 0.3-4x
+function updateGrabs(frame, viewerPose, dt){
+  const head=headPos(viewerPose);
+  for(const [source,g] of grabs){
+    const C=poseMat(frame,source,true); if(!C) continue;
+    const pl=objs[g.index];
+    if(!pl.active){grabs.delete(source);continue}
+    const [sMin,sMax]=scaleLimits(pl);
+    const squeezed=gripPressed(source);
+    if(squeezed){
+      const d=Math.hypot(C[12]-head[0],C[13]-head[1],C[14]-head[2]);
+      if(!g.scaling){
+        g.scaling=true; g.startScale=pl.scale; g.startDist=Math.max(d,0.12);
+      }else{
+        pl.scale=Math.max(sMin,Math.min(sMax, g.startScale*(d/g.startDist)));
+      }
+    }else{
+      if(g.scaling){
+        g.offset=mul(invertRT(C),pl.rt);
+        g.scaling=false;
+      }
+      pl.rt=mul(C, g.offset);
+    }
+    const sy=stickAxis(source.gamepad,3,1);
+    if(sy){
+      pl.scale=Math.max(sMin,Math.min(sMax, pl.scale*Math.exp(-SCALE_RATE*sy*dt)));
+    }
+    if(pl.kind==='win'){
+      const sx=stickAxis(source.gamepad,2,0);
+      if(!g.stickLatched){
+        if(sx>0.5){ cycleAsset(pl,+1); g.stickLatched=1; }
+        else if(sx<-0.5){ cycleAsset(pl,-1); g.stickLatched=-1; }
+      }else if(Math.abs(sx)<0.2) g.stickLatched=0;
+    }
+  }
+}
+function pollButtons(viewerPose){
+  if(!xrSession) return;
+  let a=false,b=false,s=false;
+  for(const src of xrSession.inputSources){
+    const bt=src.gamepad&&src.gamepad.buttons; if(!bt) continue;
+    const on=x=>x&&(x.pressed||x.value>0.5);
+    if(on(bt[4]))a=true; if(on(bt[5]))b=true; if(on(bt[3]))s=true;
+  }
+  if(a&&!resetHeld){ grabs.clear(); placeInFront(viewerPose) }
+  if(b&&!panelHeld){ showPanelNearGaze() }
+  if(s&&!stickHeld){
+    let grabbedFx=-1; for(const g of grabs.values()) if(objs[g.index]&&objs[g.index].kind==='fx') grabbedFx=g.index;
+    if(grabbedFx>=0) removeFx(grabbedFx); else toggleWindowC();
+  }
+  resetHeld=a; panelHeld=b; stickHeld=s;
+}
+function updateHover(frame){
+  hoverIndex=-1;
+  let nextPanelHover=null;
+  if(!xrSession||!placed){ if(panelHoverBtn!==null){panelHoverBtn=null; uploadPanel();} return; }
+  for(const src of xrSession.inputSources){
+    if(grabs.has(src)){hoverIndex=grabs.get(src).index; break}
+    if(src.hand && !handRayOn(src)) continue; // hidden hand ray does not hover-outline
+    const h=pickFor(frame,src);
+    if(h){
+      hoverIndex=h.idx;
+      if(h.idx===PANEL && h.point) nextPanelHover=panelButtonAt(objs[PANEL], h.point);
+      break;
+    }
+  }
+  if(nextPanelHover!==panelHoverBtn){ panelHoverBtn=nextPanelHover; uploadPanel(); }
+}
+// Thumbstick left/right while a ray points at the panel (and that hand is not grabbing) flips the picker page.
+const pageStick=new Map();
+function updatePanelPaging(frame){
+  if(!xrSession||!placed||!objs[PANEL]||!objs[PANEL].active) return;
+  for(const src of xrSession.inputSources){
+    const gp=src.gamepad; if(!gp) continue;
+    if(grabs.has(src)){ pageStick.delete(src); continue; }
+    const sx=stickAxis(gp,2,0);
+    const latched=pageStick.get(src)||0;
+    if(!sx || Math.abs(sx)<0.2){ if(latched) pageStick.set(src,0); continue; }
+    if(latched) continue;
+    const h=pickFor(frame,src);
+    if(!h||h.idx!==PANEL) continue;
+    if(Math.abs(sx)>0.5){ stepCardPage(sx>0?1:-1); pageStick.set(src,sx>0?1:-1); }
+  }
+}
+function hoverVal(i){
+  for(const g of grabs.values()) if(g.index===i) return g.scaling?3:2;
+  return hoverIndex===i?1:0;
+}
+function distToViewer(o, viewerM){
+  const p=axesOf(o.rt).p;
+  return Math.hypot(p[0]-viewerM[12], p[1]-viewerM[13], p[2]-viewerM[14]);
+}
+
+function collectPointers(frame){
+  pointers.length=0;
+  if(!xrSession) return;
+  for(const src of xrSession.inputSources){
+    const ray=poseMat(frame,src,false); if(!ray) continue;
+    const origin=[ray[12],ray[13],ray[14]];
+    const dir=v3norm([-ray[8],-ray[9],-ray[10]]);
+    const g=grabs.get(src);
+    let hit=pickAlongRay(origin,dir);
+    if(g && objs[g.index] && objs[g.index].active){
+      const rp=rayPlane(objs[g.index],origin,dir);
+      if(rp) hit={idx:g.index, t:rp.t, point:rp.point, grabbed:true};
+    }
+    const pinch=!!(src.gamepad&&src.gamepad.buttons&&src.gamepad.buttons[0]&&(src.gamepad.buttons[0].pressed||src.gamepad.buttons[0].value>0.5));
+    pointers.push({src, origin, dir, hit, grab:g, isHand:!!src.hand, pinch, scaling:!!(g&&g.scaling), rayOn:handRayOn(src)});
+  }
+}
+
+function drawGizmoQuad(P,V,M,color,mode,vp){
+  gl.viewport(vp.x,vp.y,vp.width,vp.height);
+  gl.useProgram(gprog); gl.bindVertexArray(vao);
+  gl.uniformMatrix4fv(gP,false,P); gl.uniformMatrix4fv(gV,false,V); gl.uniformMatrix4fv(gM,false,M);
+  gl.uniform4f(gColor,color[0],color[1],color[2],color[3]); gl.uniform1f(gMode,mode);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  gl.disable(gl.CULL_FACE);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+}
+function billboardAt(pos, sx, sy, viewerM){
+  const r=[viewerM[0],viewerM[1],viewerM[2]], u=[viewerM[4],viewerM[5],viewerM[6]];
+  return new Float32Array([
+    r[0]*sx,r[1]*sx,r[2]*sx,0,
+    u[0]*sy,u[1]*sy,u[2]*sy,0,
+    viewerM[8],viewerM[9],viewerM[10],0,
+    pos[0],pos[1],pos[2],1]);
+}
+function rayQuadM(start, end, width, viewerM){
+  const mid=[(start[0]+end[0])/2,(start[1]+end[1])/2,(start[2]+end[2])/2];
+  const f=v3norm(v3sub(end,start));
+  const cam=[viewerM[12]-mid[0],viewerM[13]-mid[1],viewerM[14]-mid[2]];
+  let side=v3cross(f,cam); const sl=v3len(side);
+  if(sl<1e-5) side=v3cross(f,[viewerM[4],viewerM[5],viewerM[6]]);
+  side=v3norm(side);
+  const len=v3len(v3sub(end,start));
+  // x along ray, y along side (width)
+  return new Float32Array([
+    f[0]*len, f[1]*len, f[2]*len, 0,
+    side[0]*width, side[1]*width, side[2]*width, 0,
+    0,0,0,0,
+    mid[0],mid[1],mid[2],1]);
+}
+function capsuleM(a, b, radius, viewerM){
+  const mid=[(a[0]+b[0])/2,(a[1]+b[1])/2,(a[2]+b[2])/2];
+  const f=v3norm(v3sub(b,a));
+  const len=v3len(v3sub(b,a));
+  const cam=[viewerM[12]-mid[0],viewerM[13]-mid[1],viewerM[14]-mid[2]];
+  let side=v3cross(f,cam); if(v3len(side)<1e-5) side=v3cross(f,[0,1,0]);
+  side=v3norm(side);
+  // extra length for rounded caps: shader treats |x|>1 as the cap
+  const ext=len+2*radius;
+  return new Float32Array([
+    f[0]*ext, f[1]*ext, f[2]*ext, 0,
+    side[0]*2*radius, side[1]*2*radius, side[2]*2*radius, 0,
+    0,0,0,0,
+    mid[0],mid[1],mid[2],1]);
+}
+
+function drawPointers(P,V,vp,viewerM){
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(false);
+  for(const p of pointers){
+    const grabbing=!!p.grab, scaling=p.scaling;
+    // Controllers always show a ray. Hands: only when rayOn is latched, plus a reticle while grabbing.
+    const showRay=!p.isHand || !!p.rayOn;
+    const showReticle=(showRay && !!p.hit) || grabbing;
+    if(!showRay && !showReticle) continue;
+    const col=scaling?[1.0,0.78,0.18,0.95]:grabbing?[0.15,1.0,1.0,0.9]:p.hit?[0.75,0.9,1.0,0.75]:[0.8,0.85,0.9,0.35];
+    const end=p.hit?p.hit.point:[p.origin[0]+p.dir[0]*2.4, p.origin[1]+p.dir[1]*2.4, p.origin[2]+p.dir[2]*2.4];
+    if(showRay) drawGizmoQuad(P,V,rayQuadM(p.origin,end,0.006,viewerM),col,0,vp);
+    if(showReticle && p.hit){
+      drawGizmoQuad(P,V,billboardAt(p.hit.point,0.028,0.028,viewerM),col,1,vp);
+      if(scaling) drawTextured(P,V,billboardAt([p.hit.point[0],p.hit.point[1]+0.045,p.hit.point[2]],0.05,0.05,viewerM),iconTex,1,0,0,0,128,vp,false);
+    }
+  }
+  gl.depthMask(true);
+}
+
+// ---- gesture-gated hand rays (point on, fist off; everything else is neutral) ----
+const handRayStates=new Map(); // XRInputSource -> {rayOn, pending, pendingT, pose, measures}
+function handRayOn(src){
+  if(!src) return false;
+  if(!src.hand) return true; // controllers keep their rays
+  const st=handRayStates.get(src);
+  return !!(st&&st.rayOn);
+}
+function handJointPositions(frame, hand){
+  const pos={};
+  if(!frame||!hand) return pos;
+  eachHandJoint(hand,(name,space)=>{
+    const p=jointPoseOf(frame,space); if(!p||!p.transform) return;
+    const m=p.transform.matrix;
+    pos[name]={p:[m[12],m[13],m[14]], r:jointRadius(name,p)};
+  });
+  return pos;
+}
+function ptOf(pos, name){
+  const j=pos&&pos[name]; if(!j) return null;
+  return Array.isArray(j)?j:j.p;
+}
+function measureFinger(pos, prefix){
+  const wrist=ptOf(pos,'wrist'), meta=ptOf(pos,prefix+'-metacarpal');
+  const prox=ptOf(pos,prefix+'-phalanx-proximal');
+  const mid=ptOf(pos,prefix+'-phalanx-intermediate');
+  const dist=ptOf(pos,prefix+'-phalanx-distal'), tip=ptOf(pos,prefix+'-tip');
+  if(!wrist||!tip) return null;
+  const knuckle=prox||meta; if(!knuckle) return null;
+  const scale=Math.max(v3len(v3sub(knuckle,wrist)), 1e-4);
+  const ext=v3len(v3sub(tip,wrist))/scale;
+  const a0=meta||wrist, a1=prox||meta||wrist;
+  const b0=mid||dist||prox||meta, b1=tip;
+  const da=v3norm(v3sub(a1,a0)), db=v3norm(v3sub(b1,b0));
+  const curl=0.5*(1-(da[0]*db[0]+da[1]*db[1]+da[2]*db[2])); // 0 straight, 1 folded
+  return {ext, curl};
+}
+function isExtended(m, stay){
+  if(!m) return false;
+  if(stay) return m.ext>=GESTURE.extOnLow || m.curl<=GESTURE.curlExtStay;
+  return m.ext>=GESTURE.extOn && m.curl<=GESTURE.curlExt;
+}
+function isCurled(m, stay){
+  if(!m) return false;
+  if(stay) return m.ext<=GESTURE.extOffHigh || m.curl>=GESTURE.curlFistStay;
+  return m.ext<=GESTURE.extOff && m.curl>=GESTURE.curlFist;
+}
+function thumbMetrics(pos){
+  const thumb=measureFinger(pos,'thumb');
+  const tip=ptOf(pos,'thumb-tip'), ip=ptOf(pos,'index-finger-phalanx-proximal');
+  const wrist=ptOf(pos,'wrist'), knuckle=ptOf(pos,'index-finger-phalanx-proximal')||ptOf(pos,'thumb-metacarpal');
+  let far=null;
+  if(tip&&ip&&wrist&&knuckle){
+    const scale=Math.max(v3len(v3sub(knuckle,wrist)), 1e-4);
+    far=v3len(v3sub(tip,ip))/scale;
+  }
+  return {thumb, far};
+}
+function isThumbUp(tm, stay){
+  if(!tm||!tm.thumb) return false;
+  const farOk=tm.far==null?true:(stay?tm.far>=GESTURE.thumbFarLow:tm.far>=GESTURE.thumbFar);
+  return farOk && isExtended(tm.thumb, stay);
+}
+function isThumbTucked(tm, stay){
+  if(!tm||!tm.thumb) return false;
+  const farTuck=tm.far!=null && (stay?tm.far<=GESTURE.thumbTuckHigh:tm.far<=GESTURE.thumbTuck);
+  return farTuck || isCurled(tm.thumb, stay);
+}
+// Returns 'point' | 'fist' | 'neutral'. stay=previous pose, used for hysteresis.
+function classifyHandPose(pos, stayPose){
+  if(!pos||!ptOf(pos,'wrist')||!ptOf(pos,'index-finger-tip')) return 'neutral';
+  const index=measureFinger(pos,'index-finger');
+  const middle=measureFinger(pos,'middle-finger');
+  const ring=measureFinger(pos,'ring-finger');
+  const pinky=measureFinger(pos,'pinky-finger');
+  const tm=thumbMetrics(pos);
+  const stayP=stayPose==='point', stayF=stayPose==='fist';
+  const othersCurled=isCurled(middle,stayP||stayF) && isCurled(ring,stayP||stayF) && isCurled(pinky,stayP||stayF);
+  const pointing=isExtended(index,stayP) && isThumbUp(tm,stayP) && othersCurled;
+  const fisting=isCurled(index,stayF) && isCurled(middle,stayF) && isCurled(ring,stayF) && isCurled(pinky,stayF) && isThumbTucked(tm,stayF);
+  // Pinch (index+thumb close, other fingers anything) and an open palm both fall through as neutral.
+  if(pointing && !fisting) return 'point';
+  if(fisting && !pointing) return 'fist';
+  return 'neutral';
+}
+function updateHandGestures(frame, nowMs){
+  const now=(nowMs!=null)?nowMs:(typeof performance!=='undefined'?performance.now():0);
+  if(!xrSession||!frame) return;
+  const seen=new Set();
+  for(const src of xrSession.inputSources){
+    if(!src.hand) continue;
+    seen.add(src);
+    let st=handRayStates.get(src);
+    if(!st){ st={rayOn:false, pending:null, pendingT:0, pose:'neutral', measures:null}; handRayStates.set(src,st); }
+    const pos=handJointPositions(frame, src.hand);
+    const pose=classifyHandPose(pos, st.pose==='neutral'? (st.rayOn?'point':null) : st.pose);
+    st.pose=pose;
+    st.measures={
+      index:measureFinger(pos,'index-finger'),
+      middle:measureFinger(pos,'middle-finger'),
+      ring:measureFinger(pos,'ring-finger'),
+      pinky:measureFinger(pos,'pinky-finger'),
+      thumb:thumbMetrics(pos)
+    };
+    const want=(pose==='point' && !st.rayOn)?'on':(pose==='fist' && st.rayOn)?'off':null;
+    if(!want){ st.pending=null; st.pendingT=0; continue; }
+    if(st.pending!==want){ st.pending=want; st.pendingT=now; continue; }
+    if(now-st.pendingT>=GESTURE.holdMs){
+      st.rayOn=(want==='on');
+      st.pending=null; st.pendingT=0;
+    }
+  }
+  for(const src of [...handRayStates.keys()]) if(!seen.has(src)) handRayStates.delete(src);
+}
+
+// ---- solid hands (2026-12-09, his ask): opaque, finger-thick capsules + a real palm ----
+// The skeleton look was the page's own ghost rendering: translucent pale-blue capsules
+// along the finger bones plus dots at every joint. Quest Browser does not reliably show
+// its system hand mesh in immersive-ar, so we draw our own. Solid is now the default;
+// ?hands=ghost restores the old translucent skeleton. (Style is read inside drawHands:
+// QS is declared further down the file, so a top-level read here would hit its
+// temporal dead zone and break the whole page at load.)
+const HAND_JOINTS=['wrist',
+  'thumb-metacarpal','thumb-phalanx-proximal','thumb-phalanx-distal','thumb-tip',
+  'index-finger-metacarpal','index-finger-phalanx-proximal','index-finger-phalanx-intermediate','index-finger-phalanx-distal','index-finger-tip',
+  'middle-finger-metacarpal','middle-finger-phalanx-proximal','middle-finger-phalanx-intermediate','middle-finger-phalanx-distal','middle-finger-tip',
+  'ring-finger-metacarpal','ring-finger-phalanx-proximal','ring-finger-phalanx-intermediate','ring-finger-phalanx-distal','ring-finger-tip',
+  'pinky-finger-metacarpal','pinky-finger-phalanx-proximal','pinky-finger-phalanx-intermediate','pinky-finger-phalanx-distal','pinky-finger-tip'];
+const HAND_BONES=(function(){
+  const b=[], fingers=['thumb','index-finger','middle-finger','ring-finger','pinky-finger'];
+  const thumb=['metacarpal','phalanx-proximal','phalanx-distal','tip'];
+  const finger=['metacarpal','phalanx-proximal','phalanx-intermediate','phalanx-distal','tip'];
+  for(const f of fingers){
+    const chain=(f==='thumb'?thumb:finger).map(p=>f+'-'+p);
+    b.push(['wrist',chain[0]]);
+    for(let i=0;i<chain.length-1;i++) b.push([chain[i],chain[i+1]]);
+  }
+  return b;
+})();
+function jointRadius(name, pose){
+  if(pose&&pose.radius>0) return Math.max(0.004, Math.min(0.022, pose.radius));
+  if(name==='wrist') return 0.018;
+  if(/metacarpal$/.test(name)) return 0.011;
+  if(/proximal$/.test(name)) return 0.009;
+  if(/intermediate$/.test(name)) return 0.008;
+  if(/distal$/.test(name)) return 0.007;
+  return 0.0065;
+}
+function eachHandJoint(hand, fn){
+  if(!hand) return;
+  if(typeof hand.entries==='function'){ for(const [n,s] of hand.entries()) fn(n,s); return; }
+  if(typeof hand.get==='function'){ for(const n of HAND_JOINTS){ const s=hand.get(n); if(s) fn(n,s); } }
+}
+function jointPoseOf(frame, space){
+  if(!space||!frame) return null;
+  try{
+    if(frame.getJointPose){ const p=frame.getJointPose(space, refSpace); if(p) return p; }
+    return frame.getPose(space, refSpace);
+  }catch(e){ return null; }
+}
+function drawHands(P,V,vp,viewerM,frame){
+  lastHands={jointCount:0, boneCount:0, alpha:0, grabbing:false, sources:0};
+  if(!xrSession||!frame) return;
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(false); // never write depth; sit in front of or behind windows correctly
+  const ghost=(QS.get('hands')==='ghost');
+  const col=[0.78,0.94,1.0];
+  for(const src of xrSession.inputSources){
+    if(!src.hand) continue;
+    lastHands.sources++;
+    const grabbing=grabs.has(src);
+    const alpha=ghost?(grabbing?0.22:0.35):(grabbing?0.95:1.0); // solid: opaque, barely dimmed while grabbing
+    lastHands.alpha=alpha; lastHands.grabbing=lastHands.grabbing||grabbing;
+    const pos=handJointPositions(frame, src.hand);
+    const rayLit=handRayOn(src);
+    for(const [a,b] of HAND_BONES){
+      if(!pos[a]||!pos[b]) continue;
+      const r=Math.min(pos[a].r,pos[b].r)*(ghost?0.85:1.9); // solid: finger-thick, not bone-thin
+      drawGizmoQuad(P,V,capsuleM(pos[a].p,pos[b].p,r,viewerM),[col[0],col[1],col[2],alpha],3,vp);
+      lastHands.boneCount++;
+    }
+    for(const name in pos){
+      const j=pos[name], rad=j.r*(ghost?2:3.4);
+      // subtle index-tip tint while the pointing ray is latched on
+      const c=(rayLit && name==='index-finger-tip')?[0.55,1.0,0.80]:col;
+      drawGizmoQuad(P,V,billboardAt(j.p,rad,rad,viewerM),[c[0],c[1],c[2],alpha],2,vp);
+      lastHands.jointCount++;
+    }
+    if(!ghost) drawPalm(P,V,pos,viewerM,alpha);
+  }
+  gl.depthMask(true);
+}
+// Palm slab: a flat opaque quad across the knuckles and down to the wrist, so the hand
+// reads as a hand instead of five tubes. Mode 0 is the gizmo shader's flat solid fill.
+function drawPalm(P,V,pos,viewerM,alpha){
+  const w=pos['wrist'], im=pos['index-finger-metacarpal'], mm=pos['middle-finger-metacarpal'], pm=pos['pinky-finger-metacarpal'];
+  if(!w||!im||!mm||!pm) return;
+  const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+  const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]];
+  const mul=(a,k)=>[a[0]*k,a[1]*k,a[2]*k];
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const knuckle=sub(pm.p,im.p);                 // across the knuckles
+  const along=sub(mm.p,w.p);                    // wrist -> middle knuckle
+  const cx=mul(add(add(w.p,im.p),add(mm.p,pm.p)),0.25); // palm centre: average of the four corners
+  const x=mul(knuckle,1.35);                    // quad spans +/-0.5 * x, so x = full width
+  const y=mul(along,1.30);                      // ... and y = full length
+  const z=cross(x,y);                           // third axis keeps the matrix well-formed
+  const M=new Float32Array([x[0],x[1],x[2],0, y[0],y[1],y[2],0, z[0],z[1],z[2],0, cx[0],cx[1],cx[2],1]);
+  drawGizmoQuad(P,V,M,[0.78,0.94,1.0,alpha],0,vp);
+}
+
+// Bezel only on opaque (non-keyed) windows, i.e. planet clips. Raincoat is a keyed cutout: frameless.
+function bezelFor(o){
+  if(o.key) return null;
+  const iw=o.bw*o.scale, ih=o.bh*o.scale, m=BEZEL.width*o.scale;
+  return {iw, ih, ow:iw+2*m, oh:ih+2*m, s:o.scale};
+}
+function drawScene(P,V,vp,eye,viewerM,frame){
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  const wins=[];
+  for(let i=0;i<WIN_C+1;i++){ const o=objs[i]; if(o&&o.rt&&o.active) wins.push(o); }
+  // Video windows are always 100% opaque. Opaque (framed) windows first, far to near, then keyed cutouts.
+  const byFar=(a,b)=>distToViewer(b,viewerM)-distToViewer(a,viewerM);
+  const solid=wins.filter(o=>!o.key).sort(byFar);
+  const keyed=wins.filter(o=>o.key).sort(byFar);
+  for(const o of solid){
+    const tw=(assets[o.asset]&&assets[o.asset].tw)||2304;
+    const bz=bezelFor(o);
+    let M=objDrawM(o);
+    if(bz) M=mul(o.rt, scaleM(bz.ow,bz.oh));
+    drawTextured(P,V,M,o.tex,0,hoverVal(objs.indexOf(o)),eye,false,tw,vp,true,1,bz);
+  }
+  for(const o of keyed){
+    const tw=(assets[o.asset]&&assets[o.asset].tw)||1344;
+    drawTextured(P,V,objDrawM(o),o.tex,0,hoverVal(objs.indexOf(o)),eye,true,tw,vp,true,1,null);
+  }
+  drawFx(P,V,vp);                           // particle clouds: after opaque + keyed windows, before the panel
+  // Panel is drawn last, blended, no depth write; slider sets its opacity.
+  const p=objs[PANEL];
+  if(p&&p.rt&&p.active) drawTextured(P,V,objDrawM(p),panelTex,1,hoverVal(PANEL),0,false,PANEL_CW,vp,false,panelOpacity,null);
+  drawHands(P,V,vp,viewerM,frame);          // after windows, depth test on, depth write off
+  drawPointers(P,V,vp,viewerM);             // rays, reticles, resize icon
+  drawFxOverlay(P,V,vp,viewerM);            // cloud hover/grab outline + remove button
+}
+
+function uploadAsset(a){
+  // Stills (Planet A/B) are uploaded once. The raincoat stays a looping video.
+  if(a.image){
+    if(a.texReady || !a.image.naturalWidth) return;
+    gl.bindTexture(gl.TEXTURE_2D,a.tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,1);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,a.image);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,0);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    a.texReady=true; a.tw=a.image.naturalWidth;
+    return;
+  }
+  const v=a.video;
+  if(!v || v.readyState<2 || !v.videoWidth) return;
+  if(v.currentTime===a.lastT) return;
+  a.lastT=v.currentTime;
+  gl.bindTexture(gl.TEXTURE_2D,a.tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,1);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,v);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,0);
+  if(!a.texReady){
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    a.texReady=true; a.tw=v.videoWidth;
+  }
+}
+function uploadSources(){ for(const a of assets) if(a.image||a.video) uploadAsset(a); }
+
+function onXRFrame(t,frame){
+  xrSession.requestAnimationFrame(onXRFrame);
+  const dt=lastXRTime?Math.min(0.05,(t-lastXRTime)/1000):0.016;
+  lastXRTime=t;
+  const pose=frame.getViewerPose(refSpace); if(!pose) return;
+  lastViewerM=pose.transform.matrix;
+  if(!placed) placeInFront(pose);
+  updateGrabs(frame, pose, dt);
+  updateSliderDrags(frame);
+  pollButtons(pose);
+  updateHandGestures(frame, t);
+  updateHover(frame);
+  updatePanelPaging(frame);
+  collectPointers(frame);
+  const layer=xrSession.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+  gl.depthMask(true); gl.clearDepth(1);
+  gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  mediaSync();
+  uploadSources();
+  flushPanel();   // at most one panel repaint/upload per frame, only if its visual state changed
+  for(const view of pose.views){
+    drawScene(view.projectionMatrix, view.transform.inverse.matrix, layer.getViewport(view), view.eye==='right'?1:0, lastViewerM, frame);
+  }
+}
+function onSelectStart(ev){ beginGrab(ev.frame, ev.inputSource) }
+function onSelectEnd(ev){ endGrab(ev.inputSource) }
+
+function xrStatus(){return 'isSecureContext='+window.isSecureContext+' ('+location.protocol.replace(':','')+')'}
+async function startXR(){
+  try{
+    if(!window.isSecureContext){
+      msg('Cannot start AR: this is not a secure context. Needs https:// or localhost. '+xrStatus()+'.'); return;
+    }
+    if(!navigator.xr){
+      msg('Cannot start AR: WebXR is missing. Use Meta Quest Browser on a Quest 3/3S. '+xrStatus()+'.'); return;
+    }
+    let ok=false, err='';
+    try{ok=await navigator.xr.isSessionSupported('immersive-ar')}catch(e){err=e.message||String(e)}
+    if(!ok){
+      msg('Cannot start AR: immersive-ar is not supported (isSessionSupported=false'+(err?'; '+err:'')+'). '+xrStatus()+'.'); return;
+    }
+    await playAllVideos();
+    // hand-tracking is optional so a headset that rejects it still starts; we also draw
+    // our own ghost hands because Quest Browser often will not show the system mesh in AR.
+    try{
+      xrSession=await navigator.xr.requestSession('immersive-ar',{optionalFeatures:['local-floor','local','hand-tracking']});
+    }catch(e1){
+      console.warn('requestSession with optionalFeatures failed, retrying bare', e1);
+      xrSession=await navigator.xr.requestSession('immersive-ar');
+    }
+    try{refSpace=await xrSession.requestReferenceSpace('local-floor')}
+    catch(e2){
+      try{refSpace=await xrSession.requestReferenceSpace('local')}
+      catch(e3){refSpace=await xrSession.requestReferenceSpace('viewer')}
+    }
+    placed=false; grabs.clear(); handRayStates.clear(); resetHeld=panelHeld=stickHeld=false; lastXRTime=0;
+    await gl.makeXRCompatible();
+    xrSession.updateRenderState({baseLayer:new XRWebGLLayer(xrSession,gl,{alpha:true,antialias:true,depth:true})});
+    xrSession.addEventListener('selectstart', onSelectStart);
+    xrSession.addEventListener('selectend', onSelectEnd);
+    xrSession.addEventListener('end',()=>{
+      xrSession=null; grabs.clear();
+      for(const a of assets) if(a.video) a.video.pause();
+      document.getElementById('ui').style.display='flex';
+      msg('Session ended. Tap to enter again. '+xrStatus());
+    });
+    document.getElementById('ui').style.display='none';
+    xrSession.requestAnimationFrame(onXRFrame);
+  }catch(e){msg('Could not start AR: '+(e.message||e)+'. '+xrStatus()+'.');console.error(e)}
+}
+
+let previewOn=false;
+const QS=new URLSearchParams(location.search);
+function previewLoop(){
+  if(!previewOn) return;
+  const dpr=window.devicePixelRatio||1,W=Math.floor(innerWidth*dpr),H=Math.floor(innerHeight*dpr);
+  if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.colorMask(true,true,true,true);
+  gl.depthMask(true); gl.clearDepth(1);
+  gl.clearColor(0.12,0.13,0.15,1); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  mediaSync();
+  uploadSources();
+  if(!placed){
+    const fake=I(); fake[12]=0;fake[13]=1.6;fake[14]=0; lastViewerM=fake;
+    placeInFront({transform:{matrix:fake}});
+    if(QS.has('rain')) applyAssetToFocus(ASSET_INDEX.rain);
+  }
+  flushPanel();
+  const P=perspective(55*Math.PI/180, W/Math.max(H,1), 0.05, 24);
+  const V=lookAt(0.0,1.65,1.2,  0,1.45,-1.5);
+  const vp={x:0,y:0,width:W,height:H};
+  const viewerM=invertRT(V);
+  if(QS.has('ana')){
+    gl.colorMask(true,false,false,true); drawScene(P,V,vp,0,viewerM,null);
+    gl.colorMask(false,true,true,true);  drawScene(P,V,vp,1,viewerM,null);
+    gl.colorMask(true,true,true,true);
+  }else drawScene(P,V,vp,QS.get('eye')==='1'?1:0,viewerM,null);
+  requestAnimationFrame(previewLoop);
+}
+
+const startBtn=document.getElementById('start');
+startBtn.onclick=async()=>{ await playAllVideos(); await startXR(); };
+
+// Videos are created lazily and only play while a window shows them (see mediaSync). The planet
+// clips and the raincoat stay muted with no audio track; music is a separate <audio>.
+async function playAllVideos(){
+  mediaSync();
+  let blocked=false;
+  for(const a of assets){
+    if(!a.video || a.unusedSince) continue;
+    a.video.muted=true; a.video.defaultMuted=true; a.video.volume=0;
+    try{ await a.video.play(); }
+    catch(e){
+      a.video.muted=true; a.video.volume=0;
+      try{ await a.video.play(); }
+      catch(e2){ blocked=true; console.warn('video play blocked', e2); }
+    }
+  }
+  if(blocked) armGesturePlay();
+  return !blocked;
+}
+function armGesturePlay(){
+  if(armGesturePlay.armed) return;
+  armGesturePlay.armed=true;
+  const once=async()=>{
+    window.removeEventListener('pointerdown', once);
+    window.removeEventListener('touchstart', once);
+    window.removeEventListener('click', once);
+    armGesturePlay.armed=false;
+    await playAllVideos();
+  };
+  window.addEventListener('pointerdown', once, {passive:true});
+  window.addEventListener('touchstart', once, {passive:true});
+  window.addEventListener('click', once, {passive:true});
+}
+
+function makeImage(url){
+  const img=new Image();
+  img.decoding='async';
+  img.src=url;
+  return img;
+}
+// ---- lazy media: nothing decodes until a window shows it ----
+function ensureAsset(a){
+  if(a.loading) return a.loading;
+  if(a.still){
+    if(a.image) return a.image.complete&&a.image.naturalWidth ? Promise.resolve(a) : (a.loading=a.image.decode().then(()=>{a.loading=null;return a},e=>{a.loading=null;throw e}));
+    const img=makeImage(a.src); a.image=img;
+    a.loading=img.decode().then(()=>{ a.loading=null; if(!img.naturalWidth) throw new Error(a.label+' failed to decode'); console.log(a.id,img.naturalWidth,img.naturalHeight,'still','key',a.key); return a; },
+                                e=>{ a.loading=null; throw new Error(a.label+' failed to decode: '+(e&&e.message||e)); });
+    return a.loading;
+  }
+  if(a.video) return Promise.resolve(a);
+  const v=makeVideo(a.src); a.video=v; a.lastT=-1;
+  a.loading=new Promise(r=>{ v.onloadeddata=r; v.onerror=r; v.load(); }).then(()=>{
+    a.loading=null;
+    if(v.error) throw new Error(a.label+' failed to decode: '+(v.error.message||v.error.code));
+    console.log(a.id,v.videoWidth,v.videoHeight,v.duration,'muted',v.muted,'vol',v.volume,'key',a.key);
+    return a;
+  });
+  return a.loading;
+}
+function releaseAsset(a){   // free the decoder / decoded bitmap and the GPU texture of an asset nobody shows
+  if(a.video){ try{a.video.pause(); const u=a.video.src; a.video.removeAttribute('src'); a.video.load(); if(u&&u.startsWith('blob:')) URL.revokeObjectURL(u);}catch(e){} a.video=null; }
+  if(a.image){ const u=a.image.src; a.image=null; if(u&&u.startsWith('blob:')) URL.revokeObjectURL(u); }
+  gl.bindTexture(gl.TEXTURE_2D,a.tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([20,20,24,255]));
+  a.texReady=false; a.lastT=-1; a.released=(a.released||0)+1; a.tw=2;
+}
+function shownAssetSet(){
+  const set=new Set();
+  for(let i=0;i<=WIN_C;i++){ const o=objs[i]; if(o&&o.kind==='win'&&o.active) set.add(o.asset); }
+  return set;
+}
+// Called every frame (cheap) and whenever a window's asset changes: kick off decoding for what is shown,
+// play only shown videos, pause the rest, and release anything unshown for a while.
+function mediaSync(){
+  if(!assets.length) return;
+  const shown=shownAssetSet(), now=performance.now();
+  const rainShown=shown.has(ASSET_INDEX.rain);
+  if(rainShown && !rainWasShown) greetEzra();
+  rainWasShown=rainShown;
+  assets.forEach((a,i)=>{
+    if(shown.has(i)){
+      a.unusedSince=0;
+      if(!a.loading && !a.failed && ((a.still&&!a.image)||(!a.still&&!a.video))) ensureAsset(a).catch(e=>{a.failed=true; msg(String(e&&e.message||e));});
+      const v=a.video;
+      if(v && v.readyState>=2 && v.paused && !a.playPending){
+        a.playPending=true; v.muted=true; v.volume=0;
+        const pr=v.play(); if(pr&&pr.then) pr.then(()=>{a.playPending=false},()=>{a.playPending=false}); else a.playPending=false;
+      }
+    }else{
+      if(a.video && !a.video.paused) a.video.pause();
+      if(a.image||a.video){
+        if(!a.unusedSince) a.unusedSince=now;
+        else if(now-a.unusedSince>RELEASE_MS && !a.loading) releaseAsset(a);
+      }
+    }
+  });
+}
+async function loadSources(){
+  for(const def of ASSET_DEFS){
+    assets.push(Object.assign({},def,{image:null, video:null, tex:makeTex(), lastT:-1, texReady:false, tw:2, unusedSince:0, loading:null}));
+  }
+  for(let i=0;i<2;i++){
+    const a=assets[i];
+    objs.push({kind:'win', rt:null, scale:1, active:true, asset:i, bw:a.w, bh:a.h, tex:a.tex, key:a.key});
+  }
+  const a0=assets[0];
+  objs.push({kind:'win', rt:null, scale:1, active:false, asset:0, bw:a0.w, bh:a0.h, tex:a0.tex, key:a0.key});
+  objs.push({kind:'panel', rt:null, scale:1, active:true, bw:PANEL_W, bh:PANEL_H});
+  for(let k=0;k<MAX_FX;k++) objs.push({kind:'fx', rt:null, scale:1, active:false, bw:FX_SIZE, bh:FX_SIZE, n:0, born:0, kindIdx:0, fx:'', phase:[0,0,0,0], t0:0});
+  await Promise.all([ensureAsset(assets[0]),ensureAsset(assets[1])]);   // the two default windows; everything else is lazy
+  uploadPanel();
+  loadThumbs();
+}
+
+async function init(){
+  try{await loadSources()}catch(e){msg('Failed to load video: '+(e.message||e));return}
+  if(!assets.slice(0,2).every(a=>(a.still&&a.image&&a.image.naturalWidth)||(!a.still&&a.video&&a.video.videoWidth))){msg('An asset failed to decode.');return}
+  let ok=false, supportErr='';
+  if(navigator.xr){try{ok=await navigator.xr.isSessionSupported('immersive-ar')}catch(e){supportErr=e.message||String(e)}}
+  const xrBit=navigator.xr?'WebXR present':'no WebXR';
+  const supportBit=ok?'isSessionSupported(immersive-ar)=true':'isSessionSupported(immersive-ar)=false'+(supportErr?' ('+supportErr+')':'');
+  if(ok){startBtn.disabled=false;msg('Ready. Tap “Enter AR (passthrough)”. '+xrBit+'; '+supportBit+'; '+xrStatus()+'.')}
+  else if(!window.isSecureContext)msg('WebXR is off: not a secure context. Open the hosted HTTPS link in Meta Quest Browser. '+xrBit+'; '+supportBit+'; '+xrStatus()+'. A 2D preview still works (?preview=1).');
+  else msg('immersive-ar is not available in this browser. Use Meta Quest Browser on a Quest 3/3S. '+xrBit+'; '+supportBit+'; '+xrStatus()+'.');
+  armGesturePlay();
+  if(QS.has('preview')){
+    await playAllVideos();
+    document.getElementById('ui').style.display='none';
+    previewOn=true; previewLoop();
+  }
+}
+function project(P,V,pos,cw,ch){
+  // clip = P*V*[x,y,z,1]
+  const x=pos[0],y=pos[1],z=pos[2];
+  const vx=V[0]*x+V[4]*y+V[8]*z+V[12], vy=V[1]*x+V[5]*y+V[9]*z+V[13], vz=V[2]*x+V[6]*y+V[10]*z+V[14], vw=V[3]*x+V[7]*y+V[11]*z+V[15];
+  const cx=P[0]*vx+P[4]*vy+P[8]*vz+P[12]*vw, cy=P[1]*vx+P[5]*vy+P[9]*vz+P[13]*vw, cw2=P[3]*vx+P[7]*vy+P[11]*vz+P[15]*vw;
+  const ndcX=cx/cw2, ndcY=cy/cw2;
+  return {x:(ndcX*0.5+0.5)*cw, y:(ndcY*0.5+0.5)*ch, ok:cw2!==0};
+}
+function readPix(x,y){
+  const p=new Uint8Array(4);
+  gl.readPixels(Math.round(x), Math.round(y), 1,1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+  return [p[0],p[1],p[2],p[3]];
+}
+function renderPreviewOnce(P,V,viewerM,eye,frame){
+  const W=canvas.width, H=canvas.height;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.colorMask(true,true,true,true); gl.depthMask(true); gl.clearDepth(1);
+  gl.clearColor(0.12,0.13,0.15,1); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  mediaSync();
+  uploadSources();
+  drawScene(P,V,{x:0,y:0,width:W,height:H},eye||0,viewerM,frame||null);
+}
+function defaultPV(){
+  const W=canvas.width,H=canvas.height;
+  const P=perspective(55*Math.PI/180, W/Math.max(H,1), 0.05, 24);
+  const V=lookAt(0.0,1.65,1.2,  0,1.45,-1.5);
+  return {P,V,viewerM:invertRT(V),W,H};
+}
+function snap(frame){
+  if(!placed){ const fake=I(); fake[12]=0;fake[13]=1.6;fake[14]=0; lastViewerM=fake; placeInFront({transform:{matrix:fake}}); }
+  const d=defaultPV();
+  renderPreviewOnce(d.P,d.V,d.viewerM,0,frame||null);
+  return d;
+}
+window.__vpDebug={
+  snap, defaultPV,
+  seek(t){for(const a of assets) if(a.video) a.video.currentTime=t;},
+  getMusicEl:()=>musicEl, setReleaseMs(v){RELEASE_MS=v;}, get releaseMs(){return RELEASE_MS},
+  objs, assets, grabs, pointers, pickAlongRay, pressButton, panelButtonAt, beginGrab, endGrab, updateGrabs, pollButtons,
+  placeInFront, showPanelNearGaze, spawnWindowC, removeWindowC, toggleWindowC, hidePanel,
+  applyAsset, applyAssetToFocus, cycleAsset, mul, invertRT, axesOf, hoverVal, collectPointers,
+  drawHands, drawPointers, drawScene, renderPreviewOnce, readPix, project, lastHandsRef:()=>lastHands,
+  GESTURE, classifyHandPose, measureFinger, thumbMetrics, updateHandGestures, handRayOn, handJointPositions, handRayStates,
+
+  get lastHands(){return lastHands}, get focusWin(){return focusWin}, get highlightAsset(){return highlightAsset},
+  setFocus(i){focusWin=i; if(objs[i]&&objs[i].kind==='win') highlightAsset=objs[i].asset;},
+  setHover(i){hoverIndex=i;},
+  setRefSpace(){refSpace={}}, setXR(s){xrSession=s},
+  PANEL_SCALE_MIN, PANEL_SCALE_MAX, PANEL_CW, PANEL_CH,
+  BTN_CLOSE, BTN_CLOSE_TOP, BTN_CLIPS, BTN_ADD, SLIDER, SLIDER_HIT, BTN_MUSIC,
+  BTN_PREV, BTN_NEXT, BTN_DOTS, VSLIDER, VSLIDER_HIT, VBAR, OBAR, CARD_STRIP, DOTS_RECT, PAGE_SIZE, PAGE_N, ASSET_N, ASSET_INDEX, ASSET_DEFS,
+  get cardPage(){return cardPage}, setCardPage, stepCardPage, showPageOf, setHighlightAsset, updatePanelPaging, pageStick,
+  get musicVol(){return musicVol}, setMusicVolume, volumeFromCanvasX, mediaSync, ensureAsset, releaseAsset, shownAssetSet, cardLayers, paintCardLayer, changedRects, panelVisualKey,
+  setViewerM(m){lastViewerM=m;}, get viewerM(){return lastViewerM},
+  FX_DEFS, CARD_DEFS, CARD_N, MAX_FX, MAX_FX_POINTS, FX_SIZE, FX_HIT_R, FX0, spawnFx, removeFx, clearFx, fxActive, fxPointsUsed, fxXAnchor, fxXHit, drawFx, drawFxOverlay, fxRayHit, fxNearPoint, setFxTime(v){fxTimeOverride=v;}, fxProg:()=>fxProg,
+  settle:async()=>{ mediaSync(); await Promise.all(assets.map(a=>a.loading).filter(Boolean)); mediaSync(); await new Promise(r=>setTimeout(r,60)); uploadSources(); },
+  panelCanvas:()=>panelC, thumbs, paintPanel, panelPerf, panelTex:()=>panelTex, panelForceFull(v){panelForceFullUpload=!!v;}, setPanelHover(b){panelHoverBtn=b; uploadPanel();}, setHighlight(i){highlightAsset=i; uploadPanel();}, updateHover, flushPanel, uploadPanel, panelStaticCanvas:()=>panelStatic,
+  BEZEL, bezelFor, toggleMusic, setMusic, musicState:()=>({on:musicOn, el:!!musicEl, paused:musicEl?musicEl.paused:null, loop:musicEl?musicEl.loop:null, t:musicEl?musicEl.currentTime:null}),
+  get panelOpacity(){return panelOpacity}, setPanelOpacity(v){setFocusOpacity(v); uploadPanel();},
+  setFocusOpacity, focusOpacity, sliderDrags, updateSliderDrags,
+
+  info(){
+    return {placed, focusWin, highlightAsset, PLANET_W, PLANET_H, RAIN_W, RAIN_H, lastHands,
+      assets:assets.map(a=>({id:a.id, key:a.key, w:a.w, h:a.h, tw:a.tw, texReady:!!a.texReady,
+        vw:(a.image&&a.image.naturalWidth)||(a.video&&a.video.videoWidth), vh:(a.image&&a.image.naturalHeight)||(a.video&&a.video.videoHeight), dur:a.video&&a.video.duration, still:!!a.still,
+        muted:a.video&&a.video.muted, vol:a.video&&a.video.volume, t:a.video&&a.video.currentTime,
+        paused:a.video&&a.video.paused, loop:a.video&&a.video.loop,
+        audioTracks:(a.video&&a.video.audioTracks&&a.video.audioTracks.length)||0,
+        hasAudioDecoded:!!(a.video&&a.video.webkitAudioDecodedByteCount>0)})),
+      objs:objs.map(o=>({kind:o.kind, active:o.active, scale:o.scale, asset:o.asset, fx:o.fx, n:o.n, key:!!o.key,
+        bw:o.bw, bh:o.bh, sharesTex:o.kind==='win'&&assets[o.asset]&&o.tex===assets[o.asset].tex})),
+      grabs:grabs.size, hoverIndex,
+      glerr:(document.getElementById('c').getContext('webgl2')||{}).getError?.() ?? 'n/a',
+      cw:document.getElementById('c').width, ch:document.getElementById('c').height};
+  }
+};
+document.getElementById('musicBtn').onclick=()=>toggleMusic();
+document.getElementById('volRange').oninput=e=>setMusicVolume(+e.target.value/100);
+window.addEventListener('keydown',e=>{
+  if((e.key==='m'||e.key==='M') && !e.repeat) toggleMusic();
+  else if(e.key==='['||e.key===']'){ if(musicOn) setMusicVolume(musicVol+(e.key===']'?0.1:-0.1)); }
+  else if(e.key>='1'&&e.key<='5'&&previewOn&&placed) spawnFx(+e.key-1);
+  else if(e.key==='ArrowLeft') stepCardPage(-1);
+  else if(e.key==='ArrowRight') stepCardPage(1);
+});
+init();
+</script></body></html>

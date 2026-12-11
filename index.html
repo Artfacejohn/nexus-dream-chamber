@@ -1619,7 +1619,7 @@ function updateHandGestures(frame, nowMs){
 // The skeleton look was the page's own ghost rendering: translucent pale-blue capsules
 // along the finger bones plus dots at every joint. Quest Browser does not reliably show
 // its system hand mesh in immersive-ar, so we draw our own. Solid is now the default;
-// ?hands=ghost restores the old translucent skeleton. (Style is read inside drawHands:
+// Skeleton/ghost is the default (restored 2026-12-11); ?hands=solid opts into solid. (Style is read inside drawHands:
 // QS is declared further down the file, so a top-level read here would hit its
 // temporal dead zone and break the whole page at load.)
 const HAND_JOINTS=['wrist',
@@ -1664,7 +1664,7 @@ function drawHands(P,V,vp,viewerM,frame){
   lastHands={jointCount:0, boneCount:0, alpha:0, grabbing:false, sources:0};
   if(!xrSession||!frame) return;
   gl.enable(gl.DEPTH_TEST); gl.depthMask(false); // never write depth; sit in front of or behind windows correctly
-  const ghost=(QS.get('hands')==='ghost');
+  const ghost=(QS.get('hands')!=='solid'); // skeleton/ghost is the default again (2026-12-11, his call after the solid-hands test); ?hands=solid opts back in
   const col=[0.78,0.94,1.0];
   for(const src of xrSession.inputSources){
     if(!src.hand) continue;
@@ -1687,13 +1687,13 @@ function drawHands(P,V,vp,viewerM,frame){
       drawGizmoQuad(P,V,billboardAt(j.p,rad,rad,viewerM),[c[0],c[1],c[2],alpha],2,vp);
       lastHands.jointCount++;
     }
-    if(!ghost) drawPalm(P,V,pos,viewerM,alpha);
+    if(!ghost) drawPalm(P,V,vp,pos,viewerM,alpha);
   }
   gl.depthMask(true);
 }
 // Palm slab: a flat opaque quad across the knuckles and down to the wrist, so the hand
 // reads as a hand instead of five tubes. Mode 0 is the gizmo shader's flat solid fill.
-function drawPalm(P,V,pos,viewerM,alpha){
+function drawPalm(P,V,vp,pos,viewerM,alpha){
   const w=pos['wrist'], im=pos['index-finger-metacarpal'], mm=pos['middle-finger-metacarpal'], pm=pos['pinky-finger-metacarpal'];
   if(!w||!im||!mm||!pm) return;
   const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
@@ -1739,7 +1739,7 @@ function drawScene(P,V,vp,eye,viewerM,frame){
   // Panel is drawn last, blended, no depth write; slider sets its opacity.
   const p=objs[PANEL];
   if(p&&p.rt&&p.active) drawTextured(P,V,objDrawM(p),panelTex,1,hoverVal(PANEL),0,false,PANEL_CW,vp,false,panelOpacity,null);
-  drawHands(P,V,vp,viewerM,frame);          // after windows, depth test on, depth write off
+  try{ drawHands(P,V,vp,viewerM,frame); }catch(e){ console.error('drawHands failed (eye kept rendering):',e); gl.depthMask(true); } // after windows; guarded so a hand bug can never kill an eye again (2026-12-11)
   drawPointers(P,V,vp,viewerM);             // rays, reticles, resize icon
   drawFxOverlay(P,V,vp,viewerM);            // cloud hover/grab outline + remove button
 }
